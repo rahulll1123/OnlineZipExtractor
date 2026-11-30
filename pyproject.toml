@@ -1,0 +1,15 @@
+[project]
+name = "ZipOpener"
+version = "2.0.0"
+description = "Remote ZIP archive explorer and selective byte-range extractor"
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6>=6.8",
+    "requests>=2.31",
+    "zstandard>=0.23",
+    "remotezip>=0.12",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

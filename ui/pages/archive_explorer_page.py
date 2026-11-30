@@ -1,0 +1,765 @@
+"""Archive Explorer page: URL opening, 7-stage progress, tree+table browser, details, extraction setup."""
+from __future__ import annotations
+
+import os
+from typing import Optional
+
+from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame,
+    QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
+    QMenu, QMessageBox, QProgressBar, QPushButton, QSplitter, QTableView,
+    QTextEdit, QToolButton, QTreeView, QVBoxLayout, QWidget,
+)
+
+from backend.errors import MappedError
+from backend.security import validate_http_url
+from backend.zip_reader import human_size
+from models.archive import ArchiveModel
+from models.entry import ArchiveEntryModel
+from services.archive_service import ArchiveService
+from services.download_service import DownloadService
+from services.settings_service import SettingsService
+from ui.delegates.status_delegate import StatusDelegate
+from ui.dialogs.size_range_dialog import SizeRangeDialog
+from ui.models.archive_table_model import ArchiveFilterProxyModel, ArchiveTableModel
+from ui.models.archive_tree_model import ArchiveTreeModel
+from ui.themes import LIGHT_TOKENS, ThemeTokens
+
+_OPEN_STAGES = [
+    ("validating_url", "1. Validating URL"),
+    ("connecting", "2. Connecting"),
+    ("checking_response", "3. Server Response"),
+    ("checking_range", "4. Byte-Range Check"),
+    ("reading_metadata", "5. Reading Metadata"),
+    ("building_model", "6. Building Model"),
+    ("ready", "7. Ready"),
+]
+
+
+class _OpenWorkerBridge(QObject):
+    stage_changed = Signal(str, str)
+    opened = Signal(object)
+    failed = Signal(object)
+
+
+class ArchiveExplorerPage(QWidget):
+    extraction_started = Signal(str)  # emits session_id
+    archive_loaded = Signal(object)   # emits ArchiveModel
+    notify = Signal(str, str)         # (message, level)
+
+    def __init__(
+        self,
+        archive_service: ArchiveService,
+        download_service: DownloadService,
+        settings_service: SettingsService,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.archive_service = archive_service
+        self.download_service = download_service
+        self.settings_service = settings_service
+        self._current_archive: Optional[ArchiveModel] = None
+        self._tokens: ThemeTokens = LIGHT_TOKENS
+        self._bridge = _OpenWorkerBridge(self)
+        self._bridge.stage_changed.connect(self._on_open_stage)
+        self._bridge.opened.connect(self._on_archive_opened)
+        self._bridge.failed.connect(self._on_archive_open_failed)
+
+        self._table_model = ArchiveTableModel(self)
+        self._proxy_model = ArchiveFilterProxyModel(self)
+        self._proxy_model.setSourceModel(self._table_model)
+        self._tree_model = ArchiveTreeModel(self)
+        self._status_delegate = StatusDelegate(self, self._tokens)
+
+        self._build_ui()
+        self._connect_signals()
+        self.refresh_from_settings()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(8)
+
+        # 1. URL Entry Card
+        url_card = QFrame()
+        url_card.setObjectName("Card")
+        url_layout = QVBoxLayout(url_card)
+        url_layout.setContentsMargins(10, 10, 10, 10)
+        url_layout.setSpacing(6)
+
+        url_row = QHBoxLayout()
+        self.url_input = QLineEdit()
+        self.url_input.setPlaceholderText("Enter remote ZIP URL (https://example.com/archive.zip)…")
+        self.paste_btn = QPushButton("Paste")
+        self.clear_btn = QPushButton("Clear")
+        self.recent_combo = QComboBox()
+        self.recent_combo.setMinimumWidth(190)
+        self.open_btn = QPushButton("Open Archive")
+        self.open_btn.setObjectName("PrimaryButton")
+
+        url_row.addWidget(QLabel("Archive URL:"))
+        url_row.addWidget(self.url_input, 1)
+        url_row.addWidget(self.paste_btn)
+        url_row.addWidget(self.clear_btn)
+        url_row.addWidget(self.recent_combo)
+        url_row.addWidget(self.open_btn)
+        url_layout.addLayout(url_row)
+
+        self.url_feedback = QLabel("")
+        self.url_feedback.setObjectName("MutedLabel")
+        self.url_feedback.setVisible(False)
+        url_layout.addWidget(self.url_feedback)
+
+        # 7-stage open progress strip
+        self.open_progress_panel = QWidget()
+        prog_layout = QVBoxLayout(self.open_progress_panel)
+        prog_layout.setContentsMargins(0, 2, 0, 0)
+        prog_layout.setSpacing(4)
+        self.open_stage_label = QLabel("Idle")
+        self.open_progress_bar = QProgressBar()
+        self.open_progress_bar.setRange(0, 0)
+        self.open_progress_bar.setMaximumHeight(14)
+        prog_layout.addWidget(self.open_stage_label)
+        prog_layout.addWidget(self.open_progress_bar)
+        self.open_progress_panel.setVisible(False)
+        url_layout.addWidget(self.open_progress_panel)
+
+        # Error card with expandable details
+        self.error_panel = QFrame()
+        self.error_panel.setObjectName("Card")
+        err_layout = QVBoxLayout(self.error_panel)
+        err_layout.setContentsMargins(8, 8, 8, 8)
+        err_top = QHBoxLayout()
+        self.error_title_lbl = QLabel("")
+        self.error_title_lbl.setWordWrap(True)
+        self.error_details_btn = QPushButton("Technical Details")
+        self.error_details_btn.setCheckable(True)
+        err_dismiss = QPushButton("Dismiss")
+        err_dismiss.clicked.connect(lambda: self.error_panel.setVisible(False))
+        err_top.addWidget(self.error_title_lbl, 1)
+        err_top.addWidget(self.error_details_btn)
+        err_top.addWidget(err_dismiss)
+        err_layout.addLayout(err_top)
+        self.error_detail_text = QTextEdit()
+        self.error_detail_text.setReadOnly(True)
+        self.error_detail_text.setMaximumHeight(90)
+        self.error_detail_text.setVisible(False)
+        self.error_details_btn.toggled.connect(self.error_detail_text.setVisible)
+        err_layout.addWidget(self.error_detail_text)
+        self.error_panel.setVisible(False)
+        url_layout.addWidget(self.error_panel)
+
+        root.addWidget(url_card)
+
+        # 2. Archive Summary Strip
+        summary_card = QFrame()
+        summary_card.setObjectName("Card")
+        sum_layout = QHBoxLayout(summary_card)
+        sum_layout.setContentsMargins(10, 6, 10, 6)
+        self.sum_name = QLabel("<b>No archive loaded</b>")
+        self.sum_host = QLabel("Host: —")
+        self.sum_size = QLabel("Archive size: Unknown")
+        self.sum_counts = QLabel("Entries: —")
+        self.sum_zip64 = QLabel("ZIP64: Unknown")
+        self.sum_parser = QLabel("Parser: —")
+        self.sum_range = QLabel("Range: Unknown")
+        self.sum_validated = QLabel("Validated: —")
+        for lbl in (
+            self.sum_name, self.sum_host, self.sum_size, self.sum_counts,
+            self.sum_zip64, self.sum_parser, self.sum_range, self.sum_validated,
+        ):
+            lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            sum_layout.addWidget(lbl)
+        sum_layout.addStretch()
+        root.addWidget(summary_card)
+
+        # 3. Filter & Selection Toolbar
+        tools_row = QHBoxLayout()
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Search filename or path…")
+        self.ext_combo = QComboBox()
+        self.ext_combo.addItem("All Types")
+        self.selected_only_cb = QCheckBox("Show Selected Only")
+        self.clear_folder_filter_btn = QPushButton("All Folders")
+        self.clear_folder_filter_btn.setToolTip("Show entries across the entire archive")
+
+        self.sel_visible_btn = QPushButton("Select Visible")
+        self.sel_all_btn = QPushButton("Select All")
+        self.sel_clear_btn = QPushButton("Clear")
+        self.sel_invert_btn = QPushButton("Invert")
+
+        self.more_sel_btn = QToolButton()
+        self.more_sel_btn.setText("More Actions ▾")
+        self.more_sel_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        more_menu = QMenu(self.more_sel_btn)
+        more_menu.addAction("Select by Size Range…", self._select_by_size_range)
+        more_menu.addAction("Select by File Type…", self._select_by_file_type)
+        more_menu.addSeparator()
+        more_menu.addAction("Copy Selected Entry Path", self._copy_focused_path)
+        more_menu.addAction("Open Containing Folder in Tree", self._open_containing_folder)
+        self.more_sel_btn.setMenu(more_menu)
+
+        self.details_toggle_btn = QPushButton("Details")
+        self.details_toggle_btn.setCheckable(True)
+        self.details_toggle_btn.setChecked(True)
+
+        tools_row.addWidget(self.search_input, 1)
+        tools_row.addWidget(self.ext_combo)
+        tools_row.addWidget(self.selected_only_cb)
+        tools_row.addWidget(self.clear_folder_filter_btn)
+        tools_row.addWidget(self.sel_visible_btn)
+        tools_row.addWidget(self.sel_all_btn)
+        tools_row.addWidget(self.sel_clear_btn)
+        tools_row.addWidget(self.sel_invert_btn)
+        tools_row.addWidget(self.more_sel_btn)
+        tools_row.addWidget(self.details_toggle_btn)
+        root.addLayout(tools_row)
+
+        # 4. Horizontal Splitter: Folder Tree | File Table | File Details
+        self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        self.tree_view = QTreeView()
+        self.tree_view.setModel(self._tree_model)
+        self.tree_view.setAlternatingRowColors(True)
+        self.tree_view.setUniformRowHeights(True)
+        self.tree_view.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.tree_view.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.tree_view.header().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+
+        self.table_view = QTableView()
+        self.table_view.setModel(self._proxy_model)
+        self.table_view.setSortingEnabled(True)
+        self.table_view.setAlternatingRowColors(True)
+        self.table_view.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
+        self.table_view.setSelectionMode(QTableView.SelectionMode.SingleSelection)
+        self.table_view.verticalHeader().setVisible(False)
+        self.table_view.verticalHeader().setDefaultSectionSize(26)
+        self.table_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table_view.setItemDelegateForColumn(ArchiveTableModel.COL_STATUS, self._status_delegate)
+
+        hdr = self.table_view.horizontalHeader()
+        hdr.setSectionResizeMode(ArchiveTableModel.COL_CHECK, QHeaderView.ResizeMode.Fixed)
+        self.table_view.setColumnWidth(ArchiveTableModel.COL_CHECK, 32)
+        hdr.setSectionResizeMode(ArchiveTableModel.COL_NAME, QHeaderView.ResizeMode.Interactive)
+        self.table_view.setColumnWidth(ArchiveTableModel.COL_NAME, 210)
+        hdr.setSectionResizeMode(ArchiveTableModel.COL_PATH, QHeaderView.ResizeMode.Stretch)
+
+        # Details Panel
+        self.details_panel = QFrame()
+        self.details_panel.setObjectName("Card")
+        self.details_panel.setMinimumWidth(230)
+        det_layout = QVBoxLayout(self.details_panel)
+        det_layout.setContentsMargins(10, 10, 10, 10)
+        det_title = QLabel("File Details")
+        det_title.setObjectName("SectionTitle")
+        det_layout.addWidget(det_title)
+
+        form = QFormLayout()
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        self.det_path = QLabel("—")
+        self.det_path.setWordWrap(True)
+        self.det_name = QLabel("—")
+        self.det_size = QLabel("—")
+        self.det_csize = QLabel("—")
+        self.det_crc = QLabel("—")
+        self.det_method = QLabel("—")
+        self.det_kind = QLabel("—")
+        self.det_enc = QLabel("Unavailable")
+        self.det_sel = QLabel("—")
+        for lbl in (
+            self.det_path, self.det_name, self.det_size, self.det_csize,
+            self.det_crc, self.det_method, self.det_kind, self.det_enc, self.det_sel,
+        ):
+            lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        form.addRow("Path:", self.det_path)
+        form.addRow("Name:", self.det_name)
+        form.addRow("Uncompressed:", self.det_size)
+        form.addRow("Compressed:", self.det_csize)
+        form.addRow("CRC32:", self.det_crc)
+        form.addRow("Compression:", self.det_method)
+        form.addRow("Kind:", self.det_kind)
+        form.addRow("Encrypted:", self.det_enc)
+        form.addRow("Selection:", self.det_sel)
+        det_layout.addLayout(form)
+
+        self.adv_toggle = QPushButton("Advanced Metadata ▾")
+        self.adv_toggle.setCheckable(True)
+        det_layout.addWidget(self.adv_toggle)
+        self.adv_box = QWidget()
+        adv_form = QFormLayout(self.adv_box)
+        self.det_offset = QLabel("—")
+        self.det_span = QLabel("—")
+        self.det_entry_id = QLabel("—")
+        adv_form.addRow("Header offset:", self.det_offset)
+        adv_form.addRow("Raw span:", self.det_span)
+        adv_form.addRow("Entry ID:", self.det_entry_id)
+        self.adv_box.setVisible(False)
+        self.adv_toggle.toggled.connect(self.adv_box.setVisible)
+        det_layout.addWidget(self.adv_box)
+        det_layout.addStretch()
+
+        self.main_splitter.addWidget(self.tree_view)
+        self.main_splitter.addWidget(self.table_view)
+        self.main_splitter.addWidget(self.details_panel)
+        self.main_splitter.setStretchFactor(0, 2)
+        self.main_splitter.setStretchFactor(1, 5)
+        self.main_splitter.setStretchFactor(2, 2)
+        root.addWidget(self.main_splitter, 1)
+
+        # 5. Extraction Setup Panel
+        extract_box = QGroupBox("Extraction Setup")
+        ex_layout = QVBoxLayout(extract_box)
+        ex_layout.setContentsMargins(10, 12, 10, 8)
+        ex_layout.setSpacing(6)
+
+        row1 = QHBoxLayout()
+        self.dest_input = QLineEdit()
+        self.dest_browse_btn = QPushButton("Browse…")
+        self.conflict_combo = QComboBox()
+        self.conflict_combo.addItem("Ask before overwriting", "ask")
+        self.conflict_combo.addItem("Skip existing files", "skip")
+        self.conflict_combo.addItem("Rename new files", "rename")
+        self.conflict_combo.addItem("Overwrite existing files", "overwrite")
+        self.preserve_struct_cb = QCheckBox("Preserve folder structure")
+        self.empty_folders_cb = QCheckBox("Create empty folders")
+
+        row1.addWidget(QLabel("Destination:"))
+        row1.addWidget(self.dest_input, 1)
+        row1.addWidget(self.dest_browse_btn)
+        row1.addWidget(QLabel("Conflict policy:"))
+        row1.addWidget(self.conflict_combo)
+        row1.addWidget(self.preserve_struct_cb)
+        row1.addWidget(self.empty_folders_cb)
+        ex_layout.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        self.selection_summary_lbl = QLabel("Selected: 0 files (0.0 B)")
+        self.preflight_lbl = QLabel("")
+        self.preflight_lbl.setObjectName("MutedLabel")
+        self.check_conflicts_btn = QPushButton("Check Conflicts")
+        self.start_extract_btn = QPushButton("Start Extraction")
+        self.start_extract_btn.setObjectName("PrimaryButton")
+        self.start_extract_btn.setEnabled(False)
+
+        row2.addWidget(self.selection_summary_lbl)
+        row2.addWidget(self.preflight_lbl, 1)
+        row2.addWidget(self.check_conflicts_btn)
+        row2.addWidget(self.start_extract_btn)
+        ex_layout.addLayout(row2)
+
+        root.addWidget(extract_box)
+
+    def _connect_signals(self) -> None:
+        self.paste_btn.clicked.connect(self._paste_url)
+        self.clear_btn.clicked.connect(self._clear_url)
+        self.open_btn.clicked.connect(self._open_clicked)
+        self.url_input.returnPressed.connect(self._open_clicked)
+        self.url_input.textChanged.connect(self._on_url_text_changed)
+        self.recent_combo.activated.connect(self._on_recent_selected)
+
+        self.search_input.textChanged.connect(self._apply_filters)
+        self.ext_combo.currentTextChanged.connect(self._apply_filters)
+        self.selected_only_cb.toggled.connect(self._apply_filters)
+        self.clear_folder_filter_btn.clicked.connect(lambda: self._set_folder_filter(""))
+
+        self.sel_visible_btn.clicked.connect(self._select_visible)
+        self.sel_all_btn.clicked.connect(self._select_all)
+        self.sel_clear_btn.clicked.connect(self._clear_selection)
+        self.sel_invert_btn.clicked.connect(self._invert_selection)
+        self.details_toggle_btn.toggled.connect(self.details_panel.setVisible)
+
+        self.tree_view.clicked.connect(self._on_tree_clicked)
+        self._tree_model.folder_check_toggled.connect(self._on_tree_check_toggled)
+        self._table_model.selection_changed.connect(self._on_model_selection_changed)
+        self.table_view.selectionModel().currentRowChanged.connect(self._on_table_current_changed)
+        self.table_view.customContextMenuRequested.connect(self._on_table_context_menu)
+
+        self.dest_browse_btn.clicked.connect(self._browse_destination)
+        self.check_conflicts_btn.clicked.connect(self._run_preflight_summary)
+        self.start_extract_btn.clicked.connect(self._start_extraction)
+        self.dest_input.editingFinished.connect(self._run_preflight_summary)
+        self.preserve_struct_cb.toggled.connect(self._run_preflight_summary)
+        self.empty_folders_cb.toggled.connect(self._run_preflight_summary)
+
+    def apply_theme(self, tokens: ThemeTokens) -> None:
+        self._tokens = tokens
+        self._status_delegate.set_tokens(tokens)
+        self.table_view.viewport().update()
+
+    def refresh_from_settings(self) -> None:
+        s = self.settings_service.get_settings()
+        if not self.dest_input.text().strip():
+            self.dest_input.setText(s.default_output_dir)
+        idx = self.conflict_combo.findData(s.conflict_policy)
+        if idx >= 0:
+            self.conflict_combo.setCurrentIndex(idx)
+        self.preserve_struct_cb.setChecked(s.preserve_folder_structure)
+        self.empty_folders_cb.setChecked(s.create_empty_folders)
+        self._reload_recent_combo()
+
+    def _reload_recent_combo(self) -> None:
+        s = self.settings_service.get_settings()
+        self.recent_combo.blockSignals(True)
+        self.recent_combo.clear()
+        self.recent_combo.addItem("Recent URLs…", None)
+        for item in s.recent_urls:
+            label = f"{item.get('display_name', '')} — {item.get('display_url', '')}"
+            if item.get("requires_fresh_url") == "1":
+                label += " (re-enter signed URL)"
+            self.recent_combo.addItem(label, item)
+        self.recent_combo.blockSignals(False)
+
+    def set_url_and_open(self, url: str) -> None:
+        self.url_input.setText(url)
+        self._open_clicked()
+
+    def _on_recent_selected(self, idx: int) -> None:
+        data = self.recent_combo.itemData(idx)
+        if not isinstance(data, dict):
+            return
+        if data.get("requires_fresh_url") == "1" or not data.get("url"):
+            self.notify.emit(
+                "This recent link had credentials or signed parameters that were not stored. Paste a fresh URL.",
+                "warning",
+            )
+            return
+        self.url_input.setText(data["url"])
+
+    def _paste_url(self) -> None:
+        clip = QApplication.clipboard().text()
+        if clip:
+            self.url_input.setText(clip.strip())
+
+    def _clear_url(self) -> None:
+        self.url_input.clear()
+        self.url_feedback.setVisible(False)
+
+    def _on_url_text_changed(self, text: str) -> None:
+        if not text.strip():
+            self.url_feedback.setVisible(False)
+            return
+        ok, _norm, err = validate_http_url(text)
+        self.url_feedback.setVisible(not ok)
+        self.url_feedback.setText(err if not ok else "")
+
+    def _open_clicked(self) -> None:
+        url = self.url_input.text().strip()
+        ok, norm, err = validate_http_url(url)
+        if not ok:
+            self.url_feedback.setText(err)
+            self.url_feedback.setVisible(True)
+            return
+        self.error_panel.setVisible(False)
+        self.open_progress_panel.setVisible(True)
+        self.open_btn.setEnabled(False)
+        self.open_stage_label.setText("1. Validating URL…")
+        self.archive_service.open_archive(
+            norm,
+            on_stage=self._bridge.stage_changed.emit,
+            on_success=self._bridge.opened.emit,
+            on_error=self._bridge.failed.emit,
+        )
+
+    def _on_open_stage(self, stage_key: str, msg: str) -> None:
+        stage_map = dict(_OPEN_STAGES)
+        label = stage_map.get(stage_key, stage_key)
+        self.open_stage_label.setText(f"{label} — {msg}")
+
+    def _on_archive_opened(self, archive: ArchiveModel) -> None:
+        self._current_archive = archive
+        self.open_progress_panel.setVisible(False)
+        self.open_btn.setEnabled(True)
+        self._reload_recent_combo()
+
+        self.sum_name.setText(f"<b>{archive.display_name}</b>")
+        self.sum_host.setText(f"Host: {archive.host or '—'}")
+        self.sum_host.setToolTip(archive.source_url_redacted)
+        self.sum_size.setText(
+            f"Archive size: {human_size(archive.archive_size) if archive.archive_size is not None else 'Unknown'}"
+        )
+        self.sum_counts.setText(
+            f"Entries: {archive.total_entries:,} ({archive.file_count:,} files, {archive.folder_count:,} folders)"
+        )
+        z64 = "Yes" if archive.zip64 is True else ("No" if archive.zip64 is False else "Unknown")
+        self.sum_zip64.setText(f"ZIP64: {z64}")
+        self.sum_parser.setText(f"Parser: {archive.parser_strategy}")
+        rng = (
+            "Supported (206)" if archive.range_supported is True
+            else ("Not supported" if archive.range_supported is False else "Unknown")
+        )
+        self.sum_range.setText(f"Range: {rng}")
+        self.sum_validated.setText(f"Validated: {archive.validated_at.split('T')[-1]}")
+
+        self._table_model.set_entries(archive.entries)
+        self._tree_model.set_entries(archive.display_name, archive.entries)
+        self.tree_view.expandToDepth(0)
+
+        exts = sorted({e.extension for e in archive.entries if e.extension})
+        self.ext_combo.blockSignals(True)
+        self.ext_combo.clear()
+        self.ext_combo.addItem("All Types")
+        for ext in exts:
+            self.ext_combo.addItem(ext)
+        self.ext_combo.blockSignals(False)
+
+        self._proxy_model.set_filters(search_text="", extension_filter="All Types", folder_prefix="", selected_only=False)
+        self._on_model_selection_changed()
+        self.archive_loaded.emit(archive)
+        if archive.warnings:
+            self.notify.emit("; ".join(archive.warnings), "warning")
+        else:
+            self.notify.emit(f"Opened {archive.display_name} ({archive.file_count:,} files).", "success")
+
+    def _on_archive_open_failed(self, mapped: MappedError) -> None:
+        self.open_progress_panel.setVisible(False)
+        self.open_btn.setEnabled(True)
+        self.error_title_lbl.setText(f"<b>[{mapped.code}] {mapped.title}:</b> {mapped.message}")
+        self.error_detail_text.setPlainText(mapped.detail or mapped.message)
+        self.error_details_btn.setChecked(False)
+        self.error_panel.setVisible(True)
+        self.notify.emit(f"{mapped.title}: {mapped.message}", "error")
+
+    def _apply_filters(self) -> None:
+        self._proxy_model.set_filters(
+            search_text=self.search_input.text(),
+            extension_filter=self.ext_combo.currentText(),
+            selected_only=self.selected_only_cb.isChecked(),
+        )
+
+    def _set_folder_filter(self, folder_path: str) -> None:
+        self._proxy_model.set_filters(folder_prefix=folder_path)
+        self.clear_folder_filter_btn.setText("All Folders" if not folder_path else f"Folder: {folder_path} (Clear)")
+
+    def _on_tree_clicked(self, index) -> None:
+        folder_path = index.data(ArchiveTreeModel.FOLDER_PATH_ROLE) or ""
+        self._set_folder_filter(folder_path)
+
+    def _on_tree_check_toggled(self, entry_ids: list[str], checked: bool) -> None:
+        self._table_model.set_entries_checked(entry_ids, checked)
+
+    def _on_model_selection_changed(self) -> None:
+        checked = self._table_model.checked_ids()
+        self._tree_model.sync_checked_ids(checked)
+        selected_entries = self._table_model.checked_entries()
+        file_entries = [e for e in selected_entries if not e.is_dir]
+        total_bytes = sum(e.file_size for e in file_entries)
+        self.selection_summary_lbl.setText(
+            f"Selected: {len(file_entries):,} file(s) ({len(selected_entries):,} total) — {human_size(total_bytes)}"
+        )
+        self.start_extract_btn.setEnabled(bool(selected_entries) and self._current_archive is not None)
+        self._run_preflight_summary()
+
+    def _on_table_current_changed(self, current, _prev) -> None:
+        if not current.isValid():
+            return
+        src = self._proxy_model.mapToSource(current)
+        entry = self._table_model.entry_at(src.row())
+        if entry is None:
+            return
+        self.det_path.setText(entry.filename)
+        self.det_name.setText(entry.name)
+        self.det_size.setText("—" if entry.is_dir else human_size(entry.file_size))
+        self.det_csize.setText("—" if entry.is_dir else human_size(entry.compress_size))
+        self.det_crc.setText(f"0x{entry.crc32:08X}")
+        self.det_method.setText(entry.compress_method_name)
+        self.det_kind.setText("Directory" if entry.is_dir else f"File ({entry.extension})")
+        self.det_enc.setText(
+            "Unavailable" if entry.is_encrypted is None else ("Yes" if entry.is_encrypted else "No")
+        )
+        self.det_sel.setText("Selected" if entry.entry_id in self._table_model.checked_ids() else "Not selected")
+        self.det_offset.setText(f"{entry.header_offset:,}")
+        self.det_span.setText(f"{entry.raw_span:,} bytes")
+        self.det_entry_id.setText(entry.entry_id)
+
+    def _visible_entry_ids(self) -> list[str]:
+        ids: list[str] = []
+        for row in range(self._proxy_model.rowCount()):
+            idx = self._proxy_model.index(row, ArchiveTableModel.COL_CHECK)
+            eid = idx.data(ArchiveTableModel.ENTRY_ID_ROLE)
+            if eid:
+                ids.append(eid)
+        return ids
+
+    def _select_visible(self) -> None:
+        self._table_model.set_entries_checked(self._visible_entry_ids(), True)
+
+    def _select_all(self) -> None:
+        if self._current_archive:
+            self._table_model.set_checked_ids({e.entry_id for e in self._current_archive.entries})
+
+    def _clear_selection(self) -> None:
+        self._table_model.set_checked_ids(set())
+
+    def _invert_selection(self) -> None:
+        if not self._current_archive:
+            return
+        cur = self._table_model.checked_ids()
+        visible = set(self._visible_entry_ids())
+        new_checked = set(cur)
+        for eid in visible:
+            if eid in new_checked:
+                new_checked.remove(eid)
+            else:
+                new_checked.add(eid)
+        self._table_model.set_checked_ids(new_checked)
+
+    def _select_by_size_range(self) -> None:
+        if not self._current_archive:
+            return
+        dlg = SizeRangeDialog(self)
+        if dlg.exec():
+            lo, hi = dlg.bounds_bytes()
+            matching = [
+                e.entry_id for e in self._current_archive.entries
+                if not e.is_dir and e.file_size >= lo and (hi is None or e.file_size <= hi)
+            ]
+            self._table_model.set_entries_checked(matching, True)
+
+    def _select_by_file_type(self) -> None:
+        if not self._current_archive:
+            return
+        exts = sorted({e.extension for e in self._current_archive.entries if not e.is_dir})
+        if not exts:
+            return
+        choice, ok = QInputDialog.getItem(self, "Select by File Type", "Extension / Type:", exts, 0, False)
+        if ok and choice:
+            matching = [
+                e.entry_id for e in self._current_archive.entries
+                if not e.is_dir and e.extension == choice
+            ]
+            self._table_model.set_entries_checked(matching, True)
+
+    def _focused_entry(self) -> Optional[ArchiveEntryModel]:
+        cur = self.table_view.currentIndex()
+        if not cur.isValid():
+            return None
+        src = self._proxy_model.mapToSource(cur)
+        return self._table_model.entry_at(src.row())
+
+    def _copy_focused_path(self) -> None:
+        entry = self._focused_entry()
+        if entry:
+            QApplication.clipboard().setText(entry.filename)
+            self.notify.emit(f"Copied path: {entry.filename}", "info")
+
+    def _open_containing_folder(self) -> None:
+        entry = self._focused_entry()
+        if not entry:
+            return
+        folder = entry.parent_dir
+        idx = self._tree_model.index_for_path(folder)
+        if idx.isValid():
+            self.tree_view.setCurrentIndex(idx)
+            self.tree_view.scrollTo(idx)
+            self._set_folder_filter(folder)
+
+    def _on_table_context_menu(self, pos) -> None:
+        menu = QMenu(self)
+        menu.addAction("Copy Path", self._copy_focused_path)
+        menu.addAction("Open Containing Folder in Tree", self._open_containing_folder)
+        menu.exec(self.table_view.viewport().mapToGlobal(pos))
+
+    def _browse_destination(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "Select Destination Folder", self.dest_input.text())
+        if chosen:
+            self.dest_input.setText(chosen)
+            self._run_preflight_summary()
+
+    def _run_preflight_summary(self) -> None:
+        if self._current_archive is None:
+            self.preflight_lbl.setText("")
+            return
+        selected = self._table_model.checked_entries()
+        if not selected:
+            self.preflight_lbl.setText("")
+            return
+        res = self.download_service.check_preflight(
+            self._current_archive,
+            selected,
+            self.dest_input.text().strip(),
+            preserve_structure=self.preserve_struct_cb.isChecked(),
+            create_empty_folders=self.empty_folders_cb.isChecked(),
+        )
+        parts: list[str] = []
+        if res.errors:
+            parts.append(f"Blocked: {res.errors[0]}")
+        if res.destination_conflicts:
+            parts.append(f"{len(res.destination_conflicts)} existing destination conflict(s)")
+        if res.duplicate_collisions:
+            parts.append(f"{len(res.duplicate_collisions)} duplicate path collision(s)")
+        if res.warnings:
+            parts.append(res.warnings[0])
+        self.preflight_lbl.setText(" | ".join(parts) if parts else "Ready to extract")
+
+    def _start_extraction(self) -> None:
+        if self._current_archive is None:
+            return
+        selected = self._table_model.checked_entries()
+        if not selected:
+            return
+        s = self.settings_service.get_settings()
+        dest = self.dest_input.text().strip()
+        if s.ask_destination_each_session or not dest:
+            chosen = QFileDialog.getExistingDirectory(self, "Confirm Extraction Destination", dest or s.default_output_dir)
+            if not chosen:
+                return
+            dest = chosen
+            self.dest_input.setText(dest)
+
+        preserve = self.preserve_struct_cb.isChecked()
+        empty_dirs = self.empty_folders_cb.isChecked()
+        policy = str(self.conflict_combo.currentData() or "ask")
+        res = self.download_service.check_preflight(
+            self._current_archive,
+            selected,
+            dest,
+            preserve_structure=preserve,
+            create_empty_folders=empty_dirs,
+        )
+        if not res.ok:
+            QMessageBox.warning(self, "Cannot Start Extraction", "\n".join(res.errors))
+            return
+
+        if res.destination_conflicts or res.duplicate_collisions or res.warnings:
+            summary_lines = []
+            if res.destination_conflicts:
+                summary_lines.append(
+                    f"• {len(res.destination_conflicts)} file(s) already exist at the destination (Policy: {policy})."
+                )
+            if res.duplicate_collisions:
+                summary_lines.append(
+                    f"• {len(res.duplicate_collisions)} selected entry(ies) map to the same output path."
+                )
+            for w in res.warnings:
+                summary_lines.append(f"• {w}")
+            summary_lines.append(f"\nDestination: {dest}\nProceed with extraction?")
+            ans = QMessageBox.question(
+                self,
+                "Confirm Extraction",
+                "\n".join(summary_lines),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+
+        rec_url = ""
+        for item in s.recent_urls:
+            if item.get("display_url") == self._current_archive.source_url_redacted and item.get("url"):
+                rec_url = item["url"]
+                break
+
+        try:
+            session = self.download_service.create_session(
+                self._current_archive,
+                [e.entry_id for e in selected],
+                dest,
+                conflict_policy=policy,
+                preserve_folder_structure=preserve,
+                create_empty_folders=empty_dirs,
+                recoverable_url=rec_url,
+            )
+            self.download_service.start_session(session.session_id)
+            self.extraction_started.emit(session.session_id)
+        except Exception as exc:
+            QMessageBox.critical(self, "Extraction Error", str(exc))

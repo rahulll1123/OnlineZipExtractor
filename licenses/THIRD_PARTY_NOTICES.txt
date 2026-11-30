@@ -1,0 +1,21 @@
+ZipOpener Third-Party Notices
+=============================
+
+ZipOpener bundles the following open-source components in its standalone
+distribution. Please review the respective license terms before redistribution.
+
+1. Python Runtime (PSF License Agreement)
+   https://docs.python.org/3/license.html
+
+2. PySide6 / Qt 6 (LGPLv3 / GPLv3 / Commercial)
+   Copyright (C) The Qt Company Ltd.
+   https://doc.qt.io/qt-6/licensing.html
+
+3. requests (Apache License 2.0)
+   urllib3 (MIT License)
+   certifi (MPL-2.0)
+   charset-normalizer (MIT License)
+   idna (BSD-3-Clause)
+
+4. zstandard (BSD-3-Clause)
+   remotezip (MIT License)

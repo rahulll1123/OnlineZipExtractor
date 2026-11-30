@@ -1,0 +1,27 @@
+# Python & Virtual Environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Build & Packaging Artifacts
+dist/
+build/
+deployment/
+*.build/
+*.dist/
+*.onefile-build/
+
+# Runtime Portable Data & Logs
+data/
+logs/
+.zipopener_state/
+
+# IDE & OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
