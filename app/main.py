@@ -14,6 +14,14 @@ from ui.themes import ThemeManager
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Apply persisted GUI scale factor before QApplication initialization.
+    from persistence.paths import resolve_data_paths
+    from persistence.settings_store import SettingsStore
+    pre_paths = resolve_data_paths()
+    pre_settings = SettingsStore(pre_paths.settings_file).load()
+    if pre_settings.ui_scale_pct != 100 and "QT_SCALE_FACTOR" not in os.environ:
+        os.environ["QT_SCALE_FACTOR"] = f"{pre_settings.ui_scale_pct / 100.0:.2f}"
+
     app = QApplication(argv if argv is not None else sys.argv)
     app.setApplicationName("ZipOpener")
     app.setOrganizationName("ZipOpener")
@@ -26,8 +34,8 @@ def main(argv: list[str] | None = None) -> int:
     interrupted = container.history_service.startup_recover_interrupted()
 
     settings = container.settings_service.get_settings()
-    theme_manager = ThemeManager(settings.theme)
-    theme_manager.apply(app, settings.theme)
+    theme_manager = ThemeManager(settings.theme, font_size_pt=settings.font_size_pt)
+    theme_manager.apply(app, settings.theme, font_size_pt=settings.font_size_pt)
 
     window = MainWindow(
         settings_service=container.settings_service,

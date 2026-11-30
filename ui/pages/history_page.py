@@ -1,4 +1,4 @@
-"""History & Recovery page: persisted sessions, output validation, and safe record deletion."""
+"""History & Recovery page: grouped sessions by archive/link, output validation, and link-update attach."""
 from __future__ import annotations
 
 import os
@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QMessageBox,
-    QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QPushButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from backend.zip_reader import human_size
@@ -20,12 +20,13 @@ from ui.themes import LIGHT_TOKENS, ThemeTokens
 
 class HistoryPage(QWidget):
     reopen_url_requested = Signal(str)
+    attach_resume_requested = Signal(str, object)  # (url, DownloadSessionRecord)
     notify = Signal(str, str)
 
     def __init__(self, history_service: HistoryService, parent=None) -> None:
         super().__init__(parent)
         self.history_service = history_service
-        self._records: list[DownloadSessionRecord] = []
+        self._records_by_id: dict[str, DownloadSessionRecord] = {}
         self._tokens: ThemeTokens = LIGHT_TOKENS
         self._status_delegate = StatusDelegate(self, self._tokens)
         self._build_ui()
@@ -42,90 +43,134 @@ class HistoryPage(QWidget):
         bar_layout.setContentsMargins(10, 8, 10, 8)
         self.refresh_btn = QPushButton("Refresh")
         self.validate_btn = QPushButton("Validate Output Files")
-        self.recover_btn = QPushButton("Recover / Re-open in Explorer")
+        self.attach_btn = QPushButton("Attach Updated Link & Resume")
+        self.attach_btn.setObjectName("PrimaryButton")
+        self.recover_btn = QPushButton("Re-open in Explorer")
         self.open_dest_btn = QPushButton("Open Destination")
         self.delete_btn = QPushButton("Delete History Record")
 
         bar_layout.addWidget(self.refresh_btn)
         bar_layout.addWidget(self.validate_btn)
+        bar_layout.addWidget(self.attach_btn)
         bar_layout.addWidget(self.recover_btn)
         bar_layout.addWidget(self.open_dest_btn)
         bar_layout.addStretch()
         bar_layout.addWidget(self.delete_btn)
         root.addWidget(bar)
 
-        self.table = QTableWidget(0, 8)
-        self.table.setHorizontalHeaderLabels([
-            "Archive", "Session ID", "State", "Progress", "Output Size",
+        self.tree = QTreeWidget()
+        self.tree.setColumnCount(8)
+        self.tree.setHeaderLabels([
+            "Archive / Session Group", "Session ID", "State", "Progress", "Output Size",
             "Destination", "Updated", "Source (Redacted)",
         ])
-        self.table.setAlternatingRowColors(True)
-        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.table.verticalHeader().setVisible(False)
-        self.table.setItemDelegateForColumn(2, self._status_delegate)
-        hdr = self.table.horizontalHeader()
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setSelectionBehavior(QTreeWidget.SelectionBehavior.SelectRows)
+        self.tree.setSelectionMode(QTreeWidget.SelectionMode.SingleSelection)
+        self.tree.setItemDelegateForColumn(2, self._status_delegate)
+        hdr = self.tree.header()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        self.tree.setColumnWidth(0, 220)
         hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(7, QHeaderView.ResizeMode.Interactive)
-        root.addWidget(self.table, 1)
+        root.addWidget(self.tree, 1)
 
-        self.detail_lbl = QLabel("Select a session to inspect, validate outputs, or recover.")
+        self.detail_lbl = QLabel("Sessions for the same link or archive are grouped together. Select a session to validate, attach an updated link, or recover.")
         self.detail_lbl.setObjectName("MutedLabel")
         self.detail_lbl.setWordWrap(True)
         root.addWidget(self.detail_lbl)
 
         self.refresh_btn.clicked.connect(self.refresh)
         self.validate_btn.clicked.connect(self._validate_selected)
+        self.attach_btn.clicked.connect(self._attach_updated_link)
         self.recover_btn.clicked.connect(self._recover_selected)
         self.open_dest_btn.clicked.connect(self._open_dest)
         self.delete_btn.clicked.connect(self._delete_selected)
-        self.table.currentCellChanged.connect(self._on_row_changed)
+        self.tree.currentItemChanged.connect(self._on_item_changed)
 
     def apply_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
         self._status_delegate.set_tokens(tokens)
-        self.table.viewport().update()
+        self.tree.viewport().update()
 
     def refresh(self) -> None:
-        self._records = self.history_service.list_sessions()
-        self.table.setRowCount(len(self._records))
-        for r, rec in enumerate(self._records):
-            vals = [
-                rec.archive_name,
-                rec.session_id,
-                rec.state.replace("_", " ").title(),
-                f"{rec.completed_count}/{rec.total_selected} ({rec.failed_count} failed)",
-                f"{human_size(rec.completed_output_bytes)} / {human_size(rec.expected_output_bytes)}",
-                rec.destination_dir,
-                rec.updated_at.replace("T", " "),
-                rec.url_redacted,
-            ]
-            for c, val in enumerate(vals):
-                item = QTableWidgetItem(val)
-                item.setToolTip(val)
-                self.table.setItem(r, c, item)
+        self.tree.clear()
+        self._records_by_id.clear()
+        grouped = self.history_service.grouped_sessions()
+
+        for _gkey, sessions in grouped:
+            latest = sessions[0]
+            if len(sessions) == 1:
+                item = self._make_session_item(latest, display_name=latest.archive_name)
+                self.tree.addTopLevelItem(item)
+            else:
+                total_done = sum(s.completed_count for s in sessions)
+                total_sel = sum(s.total_selected for s in sessions)
+                group_item = QTreeWidgetItem([
+                    f"{latest.archive_name} ({len(sessions)} sessions)",
+                    f"Latest: {latest.session_id}",
+                    latest.state.replace("_", " ").title(),
+                    f"{latest.completed_count}/{latest.total_selected} (total {total_done}/{total_sel})",
+                    f"{human_size(latest.completed_output_bytes)} / {human_size(latest.expected_output_bytes)}",
+                    latest.destination_dir,
+                    latest.updated_at.replace("T", " "),
+                    latest.url_redacted,
+                ])
+                group_item.setData(0, Qt.ItemDataRole.UserRole, latest.session_id)
+                for col in range(8):
+                    group_item.setToolTip(col, group_item.text(col))
+                for s in sessions:
+                    child = self._make_session_item(s, display_name=f"Run {s.created_at.replace('T', ' ')}")
+                    group_item.addChild(child)
+                self.tree.addTopLevelItem(group_item)
+                group_item.setExpanded(True)
+
+    def _make_session_item(self, rec: DownloadSessionRecord, *, display_name: str) -> QTreeWidgetItem:
+        self._records_by_id[rec.session_id] = rec
+        vals = [
+            display_name,
+            rec.session_id,
+            rec.state.replace("_", " ").title(),
+            f"{rec.completed_count}/{rec.total_selected} ({rec.failed_count} failed)",
+            f"{human_size(rec.completed_output_bytes)} / {human_size(rec.expected_output_bytes)}",
+            rec.destination_dir,
+            rec.updated_at.replace("T", " "),
+            rec.url_redacted,
+        ]
+        item = QTreeWidgetItem(vals)
+        item.setData(0, Qt.ItemDataRole.UserRole, rec.session_id)
+        for c, val in enumerate(vals):
+            item.setToolTip(c, val)
+        return item
 
     def select_session(self, session_id: str) -> None:
         self.refresh()
-        for r, rec in enumerate(self._records):
-            if rec.session_id == session_id:
-                self.table.selectRow(r)
-                break
+        for i in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(i)
+            if top.data(0, Qt.ItemDataRole.UserRole) == session_id and top.childCount() == 0:
+                self.tree.setCurrentItem(top)
+                return
+            for j in range(top.childCount()):
+                ch = top.child(j)
+                if ch.data(0, Qt.ItemDataRole.UserRole) == session_id:
+                    self.tree.setCurrentItem(ch)
+                    return
 
     def _selected_record(self) -> Optional[DownloadSessionRecord]:
-        row = self.table.currentRow()
-        if 0 <= row < len(self._records):
-            return self._records[row]
-        return None
+        item = self.tree.currentItem()
+        if item is None:
+            return None
+        sid = item.data(0, Qt.ItemDataRole.UserRole)
+        return self._records_by_id.get(sid)
 
-    def _on_row_changed(self, row: int, *_args) -> None:
-        if 0 <= row < len(self._records):
-            rec = self._records[row]
+    def _on_item_changed(self, current: Optional[QTreeWidgetItem], _prev) -> None:
+        if current is None:
+            return
+        sid = current.data(0, Qt.ItemDataRole.UserRole)
+        rec = self._records_by_id.get(sid)
+        if rec:
             note = "Interrupted on previous shutdown." if rec.interrupted_on_exit else ""
             err = f"Last error: {rec.error_summary}" if rec.error_summary else ""
-            self.detail_lbl.setText(" | ".join(p for p in [f"Session {rec.session_id}", note, err] if p))
+            self.detail_lbl.setText(" | ".join(p for p in [f"Session {rec.session_id}", f"Folder: {rec.destination_dir}", note, err] if p))
 
     def _validate_selected(self) -> None:
         rec = self._selected_record()
@@ -144,21 +189,35 @@ class HistoryPage(QWidget):
             msg += "\n\nAffected files:\n" + "\n".join(res.missing_paths[:10])
         QMessageBox.information(self, "Output Validation Results", msg)
 
+    def _prompt_for_url(self, rec: DownloadSessionRecord, title: str) -> str:
+        default_url = rec.recoverable_url or ""
+        entered, ok = QInputDialog.getText(
+            self,
+            title,
+            f"Archive: {rec.archive_name}\nDestination folder: {rec.destination_dir}\n\n"
+            "Enter the active or refreshed archive URL to attach and continue:",
+            text=default_url,
+        )
+        return entered.strip() if ok and entered.strip() else ""
+
+    def _attach_updated_link(self) -> None:
+        rec = self._selected_record()
+        if not rec:
+            return
+        url = self._prompt_for_url(rec, "Attach Updated Link & Resume")
+        if not url:
+            return
+        self.attach_resume_requested.emit(url, rec)
+
     def _recover_selected(self) -> None:
         rec = self._selected_record()
         if not rec:
             return
         url = rec.recoverable_url
         if not url:
-            entered, ok = QInputDialog.getText(
-                self,
-                "Re-enter Source URL",
-                f"This session's URL ({rec.url_redacted}) contained credentials or signed parameters that were not saved.\n"
-                "Paste a fresh archive URL to revalidate identity and continue:",
-            )
-            if not ok or not entered.strip():
+            url = self._prompt_for_url(rec, "Re-enter Source URL")
+            if not url:
                 return
-            url = entered.strip()
         self.reopen_url_requested.emit(url)
 
     def _open_dest(self) -> None:

@@ -83,10 +83,45 @@ def sanitize_filename_part(name: str) -> str:
     return cleaned or "archive"
 
 
+def archive_head_folder_name(display_name: str) -> str:
+    """Return clean head folder name by stripping .zip suffix and sanitizing."""
+    base = os.path.basename((display_name or "").strip())
+    if base.lower().endswith(".zip"):
+        base = base[:-4]
+    return sanitize_filename_part(base or "archive")
+
+
+def extract_content_disposition_filename(header_value: str) -> str:
+    """Extract filename from HTTP Content-Disposition header if present."""
+    if not header_value:
+        return ""
+    # RFC 5987 filename*=UTF-8''...
+    m_ext = re.search(r"filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^;\r\n]+)", header_value, re.IGNORECASE)
+    if m_ext:
+        from urllib.parse import unquote
+        raw = unquote(m_ext.group(1).strip().strip('"').strip("'"))
+        base = os.path.basename(raw.replace("\\", "/"))
+        if base:
+            return base
+    m_plain = re.search(r'filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\r\n]+)', header_value, re.IGNORECASE)
+    if m_plain:
+        raw = (m_plain.group(1) or m_plain.group(2) or "").strip().strip('"').strip("'")
+        base = os.path.basename(raw.replace("\\", "/"))
+        if base:
+            return base
+    return ""
+
+
 def url_display_name(url: str) -> str:
     """Extract a clean archive display name from a URL without exposing query secrets."""
     try:
         parsed = urlparse(url.strip())
+        # Check response-content-disposition in signed URLs (S3/R2/GCS/Azure)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True):
+            if k.lower() in ("response-content-disposition", "rscd", "filename"):
+                cd_name = extract_content_disposition_filename(v) if "filename" in v.lower() else os.path.basename(v)
+                if cd_name:
+                    return cd_name
         base = os.path.basename((parsed.path or "").rstrip("/"))
         return base or parsed.hostname or "remote-archive.zip"
     except Exception:

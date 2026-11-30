@@ -57,6 +57,16 @@ class DownloadSessionRecord:
     interrupted_on_exit: bool = False
     # Optional non-secret source URL for re-opening public links; redacted links with secrets are stripped
     recoverable_url: str = ""
+    group_key: str = ""
+
+    def effective_group_key(self) -> str:
+        if self.group_key:
+            return self.group_key
+        fp = (self.archive_identity or {}).get("cd_fingerprint", "")
+        if fp:
+            return f"fp:{fp}"
+        base_url = (self.url_redacted or "").split("?", 1)[0]
+        return f"url:{base_url or self.archive_name}"
 
     def recompute_counts(self) -> None:
         records = list(self.files.values())
@@ -106,4 +116,5 @@ class DownloadSessionRecord:
             error_summary=str(data.get("error_summary", "")),
             interrupted_on_exit=bool(data.get("interrupted_on_exit", False)),
             recoverable_url=str(data.get("recoverable_url", "")),
+            group_key=str(data.get("group_key", "")),
         )

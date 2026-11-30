@@ -72,6 +72,7 @@ class DownloadsPage(QWidget):
         hdr_row = QHBoxLayout()
         self.session_combo = QComboBox()
         self.session_combo.setMinimumWidth(260)
+        self.session_combo.setMaxVisibleItems(10)
         self.pause_btn = QPushButton("Pause Session")
         self.resume_btn = QPushButton("Resume Session")
         self.cancel_btn = QPushButton("Cancel")
@@ -132,6 +133,7 @@ class DownloadsPage(QWidget):
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Filter queue by filename or path…")
         self.status_combo = QComboBox()
+        self.status_combo.setMaxVisibleItems(10)
         self.status_combo.addItems([
             "All", "Waiting", "Queued", "Downloading", "Paused",
             "Retrying", "Completed", "Failed", "Cancelled", "Skipped", "Conflict",

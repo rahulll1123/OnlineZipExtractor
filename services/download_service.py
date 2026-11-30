@@ -41,6 +41,17 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
+def resolve_archive_destination(base_dir: str, head_folder_name: str, use_subfolder: bool) -> str:
+    """Resolve effective output folder; appends <head_folder_name> unless already targeting it."""
+    clean_base = os.path.abspath((base_dir or "").strip())
+    if not use_subfolder or not head_folder_name:
+        return clean_base
+    tail = os.path.basename(clean_base.rstrip("\\/"))
+    if os.path.normcase(tail) == os.path.normcase(head_folder_name):
+        return clean_base
+    return os.path.join(clean_base, head_folder_name)
+
+
 class DownloadService:
     def __init__(
         self,
@@ -245,6 +256,7 @@ class DownloadService:
             selected_entry_ids=[m.entry_id for m in chosen_models],
             files=files,
             recoverable_url=recoverable_url,
+            group_key=f"fp:{archive.cd_fingerprint}" if archive.cd_fingerprint else f"url:{archive.source_url_redacted.split('?', 1)[0]}",
         )
         record.recompute_counts()
 

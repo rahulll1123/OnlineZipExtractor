@@ -90,7 +90,7 @@ def detect_system_dark() -> bool:
     return False
 
 
-def build_stylesheet(t: ThemeTokens) -> str:
+def build_stylesheet(t: ThemeTokens, font_size_pt: int = 10) -> str:
     return f"""
     QMainWindow, QDialog {{
         background-color: {t.window_background};
@@ -99,7 +99,18 @@ def build_stylesheet(t: ThemeTokens) -> str:
     QWidget {{
         color: {t.text_primary};
         font-family: "Segoe UI", "Inter", system-ui, sans-serif;
-        font-size: 9.5pt;
+        font-size: {font_size_pt}pt;
+    }}
+    QComboBox {{
+        combobox-popup: 0;
+    }}
+    QComboBox QAbstractItemView {{
+        background-color: {t.panel_background};
+        color: {t.text_primary};
+        border: 1px solid {t.border};
+        selection-background-color: {t.surface_selected};
+        selection-color: {t.text_primary};
+        outline: 0;
     }}
     QFrame#Sidebar {{
         background-color: {t.panel_background};
@@ -263,9 +274,10 @@ def build_stylesheet(t: ThemeTokens) -> str:
 class ThemeManager(QObject):
     theme_changed = Signal(object)  # emits ThemeTokens
 
-    def __init__(self, initial_preference: str = "system") -> None:
+    def __init__(self, initial_preference: str = "system", font_size_pt: int = 10) -> None:
         super().__init__()
         self._preference = initial_preference
+        self._font_size_pt = font_size_pt
         self._tokens = DARK_TOKENS if (initial_preference == "dark" or (initial_preference == "system" and detect_system_dark())) else LIGHT_TOKENS
 
     @property
@@ -273,12 +285,18 @@ class ThemeManager(QObject):
         return self._preference
 
     @property
+    def font_size_pt(self) -> int:
+        return self._font_size_pt
+
+    @property
     def tokens(self) -> ThemeTokens:
         return self._tokens
 
-    def apply(self, app: QApplication, preference: str | None = None) -> ThemeTokens:
+    def apply(self, app: QApplication, preference: str | None = None, font_size_pt: int | None = None) -> ThemeTokens:
         if preference is not None:
             self._preference = preference
+        if font_size_pt is not None:
+            self._font_size_pt = max(8, min(18, int(font_size_pt)))
         if self._preference == "dark":
             tokens = DARK_TOKENS
         elif self._preference == "light":
@@ -299,6 +317,6 @@ class ThemeManager(QObject):
         pal.setColor(QPalette.ColorRole.HighlightedText, QColor(tokens.text_primary))
         pal.setColor(QPalette.ColorRole.Link, QColor(tokens.accent))
         app.setPalette(pal)
-        app.setStyleSheet(build_stylesheet(tokens))
+        app.setStyleSheet(build_stylesheet(tokens, self._font_size_pt))
         self.theme_changed.emit(tokens)
         return tokens

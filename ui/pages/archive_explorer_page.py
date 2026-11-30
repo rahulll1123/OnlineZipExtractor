@@ -1,6 +1,7 @@
-"""Archive Explorer page: URL opening, 7-stage progress, tree+table browser, details, extraction setup."""
+"""Archive Explorer page: URL opening, 7-stage progress, tree+table browser, async preflight, attach-resume."""
 from __future__ import annotations
 
+import concurrent.futures
 import os
 from typing import Optional
 
@@ -17,8 +18,10 @@ from backend.security import validate_http_url
 from backend.zip_reader import human_size
 from models.archive import ArchiveModel
 from models.entry import ArchiveEntryModel
+from models.session import DownloadSessionRecord
 from services.archive_service import ArchiveService
-from services.download_service import DownloadService
+from services.download_service import DownloadService, PreflightResult, resolve_archive_destination
+from services.history_service import HistoryService
 from services.settings_service import SettingsService
 from ui.delegates.status_delegate import StatusDelegate
 from ui.dialogs.size_range_dialog import SizeRangeDialog
@@ -37,10 +40,11 @@ _OPEN_STAGES = [
 ]
 
 
-class _OpenWorkerBridge(QObject):
+class _WorkerBridge(QObject):
     stage_changed = Signal(str, str)
     opened = Signal(object)
     failed = Signal(object)
+    preflight_done = Signal(object)
 
 
 class ArchiveExplorerPage(QWidget):
@@ -53,18 +57,25 @@ class ArchiveExplorerPage(QWidget):
         archive_service: ArchiveService,
         download_service: DownloadService,
         settings_service: SettingsService,
+        history_service: Optional[HistoryService] = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self.archive_service = archive_service
         self.download_service = download_service
         self.settings_service = settings_service
+        self.history_service = history_service
         self._current_archive: Optional[ArchiveModel] = None
+        self._pending_attach_record: Optional[DownloadSessionRecord] = None
+        self._matched_history_record: Optional[DownloadSessionRecord] = None
         self._tokens: ThemeTokens = LIGHT_TOKENS
-        self._bridge = _OpenWorkerBridge(self)
+        self._preflight_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="Preflight")
+
+        self._bridge = _WorkerBridge(self)
         self._bridge.stage_changed.connect(self._on_open_stage)
         self._bridge.opened.connect(self._on_archive_opened)
         self._bridge.failed.connect(self._on_archive_open_failed)
+        self._bridge.preflight_done.connect(self._on_preflight_done)
 
         self._table_model = ArchiveTableModel(self)
         self._proxy_model = ArchiveFilterProxyModel(self)
@@ -94,7 +105,8 @@ class ArchiveExplorerPage(QWidget):
         self.paste_btn = QPushButton("Paste")
         self.clear_btn = QPushButton("Clear")
         self.recent_combo = QComboBox()
-        self.recent_combo.setMinimumWidth(190)
+        self.recent_combo.setMinimumWidth(200)
+        self.recent_combo.setMaxVisibleItems(10)
         self.open_btn = QPushButton("Open Archive")
         self.open_btn.setObjectName("PrimaryButton")
 
@@ -111,7 +123,7 @@ class ArchiveExplorerPage(QWidget):
         self.url_feedback.setVisible(False)
         url_layout.addWidget(self.url_feedback)
 
-        # 7-stage open progress strip
+        # Busy / Open progress strip (also used during 3,000+ selection feedback)
         self.open_progress_panel = QWidget()
         prog_layout = QVBoxLayout(self.open_progress_panel)
         prog_layout.setContentsMargins(0, 2, 0, 0)
@@ -124,6 +136,23 @@ class ArchiveExplorerPage(QWidget):
         prog_layout.addWidget(self.open_progress_bar)
         self.open_progress_panel.setVisible(False)
         url_layout.addWidget(self.open_progress_panel)
+
+        # Resume / Attach Banner when matching prior history exists
+        self.attach_banner = QFrame()
+        self.attach_banner.setObjectName("Card")
+        att_layout = QHBoxLayout(self.attach_banner)
+        att_layout.setContentsMargins(8, 6, 8, 6)
+        self.attach_lbl = QLabel("")
+        self.attach_lbl.setWordWrap(True)
+        self.attach_btn = QPushButton("Attach Folder & Select Unfinished")
+        self.attach_btn.setObjectName("PrimaryButton")
+        attach_dismiss = QPushButton("Dismiss")
+        attach_dismiss.clicked.connect(lambda: self.attach_banner.setVisible(False))
+        att_layout.addWidget(self.attach_lbl, 1)
+        att_layout.addWidget(self.attach_btn)
+        att_layout.addWidget(attach_dismiss)
+        self.attach_banner.setVisible(False)
+        url_layout.addWidget(self.attach_banner)
 
         # Error card with expandable details
         self.error_panel = QFrame()
@@ -160,7 +189,7 @@ class ArchiveExplorerPage(QWidget):
         self.sum_name = QLabel("<b>No archive loaded</b>")
         self.sum_host = QLabel("Host: —")
         self.sum_size = QLabel("Archive size: Unknown")
-        self.sum_counts = QLabel("Entries: —")
+        self.sum_counts = QLabel("Files: —")
         self.sum_zip64 = QLabel("ZIP64: Unknown")
         self.sum_parser = QLabel("Parser: —")
         self.sum_range = QLabel("Range: Unknown")
@@ -179,10 +208,11 @@ class ArchiveExplorerPage(QWidget):
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Search filename or path…")
         self.ext_combo = QComboBox()
+        self.ext_combo.setMaxVisibleItems(10)
         self.ext_combo.addItem("All Types")
         self.selected_only_cb = QCheckBox("Show Selected Only")
         self.clear_folder_filter_btn = QPushButton("All Folders")
-        self.clear_folder_filter_btn.setToolTip("Show entries across the entire archive")
+        self.clear_folder_filter_btn.setToolTip("Show files across the entire archive")
 
         self.sel_visible_btn = QPushButton("Select Visible")
         self.sel_all_btn = QPushButton("Select All")
@@ -317,11 +347,13 @@ class ArchiveExplorerPage(QWidget):
         self.dest_input = QLineEdit()
         self.dest_browse_btn = QPushButton("Browse…")
         self.conflict_combo = QComboBox()
+        self.conflict_combo.setMaxVisibleItems(10)
         self.conflict_combo.addItem("Ask before overwriting", "ask")
         self.conflict_combo.addItem("Skip existing files", "skip")
         self.conflict_combo.addItem("Rename new files", "rename")
         self.conflict_combo.addItem("Overwrite existing files", "overwrite")
-        self.preserve_struct_cb = QCheckBox("Preserve folder structure")
+        self.use_subfolder_cb = QCheckBox("Archive name head folder")
+        self.preserve_struct_cb = QCheckBox("Preserve folders")
         self.empty_folders_cb = QCheckBox("Create empty folders")
 
         row1.addWidget(QLabel("Destination:"))
@@ -329,12 +361,15 @@ class ArchiveExplorerPage(QWidget):
         row1.addWidget(self.dest_browse_btn)
         row1.addWidget(QLabel("Conflict policy:"))
         row1.addWidget(self.conflict_combo)
+        row1.addWidget(self.use_subfolder_cb)
         row1.addWidget(self.preserve_struct_cb)
         row1.addWidget(self.empty_folders_cb)
         ex_layout.addLayout(row1)
 
         row2 = QHBoxLayout()
         self.selection_summary_lbl = QLabel("Selected: 0 files (0.0 B)")
+        self.effective_dest_lbl = QLabel("")
+        self.effective_dest_lbl.setObjectName("MutedLabel")
         self.preflight_lbl = QLabel("")
         self.preflight_lbl.setObjectName("MutedLabel")
         self.check_conflicts_btn = QPushButton("Check Conflicts")
@@ -343,6 +378,7 @@ class ArchiveExplorerPage(QWidget):
         self.start_extract_btn.setEnabled(False)
 
         row2.addWidget(self.selection_summary_lbl)
+        row2.addWidget(self.effective_dest_lbl)
         row2.addWidget(self.preflight_lbl, 1)
         row2.addWidget(self.check_conflicts_btn)
         row2.addWidget(self.start_extract_btn)
@@ -357,6 +393,7 @@ class ArchiveExplorerPage(QWidget):
         self.url_input.returnPressed.connect(self._open_clicked)
         self.url_input.textChanged.connect(self._on_url_text_changed)
         self.recent_combo.activated.connect(self._on_recent_selected)
+        self.attach_btn.clicked.connect(self._apply_matched_history_attachment)
 
         self.search_input.textChanged.connect(self._apply_filters)
         self.ext_combo.currentTextChanged.connect(self._apply_filters)
@@ -376,11 +413,10 @@ class ArchiveExplorerPage(QWidget):
         self.table_view.customContextMenuRequested.connect(self._on_table_context_menu)
 
         self.dest_browse_btn.clicked.connect(self._browse_destination)
-        self.check_conflicts_btn.clicked.connect(self._run_preflight_summary)
+        self.check_conflicts_btn.clicked.connect(self._run_async_preflight)
         self.start_extract_btn.clicked.connect(self._start_extraction)
-        self.dest_input.editingFinished.connect(self._run_preflight_summary)
-        self.preserve_struct_cb.toggled.connect(self._run_preflight_summary)
-        self.empty_folders_cb.toggled.connect(self._run_preflight_summary)
+        self.dest_input.textChanged.connect(self._update_effective_dest_label)
+        self.use_subfolder_cb.toggled.connect(self._update_effective_dest_label)
 
     def apply_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
@@ -394,9 +430,11 @@ class ArchiveExplorerPage(QWidget):
         idx = self.conflict_combo.findData(s.conflict_policy)
         if idx >= 0:
             self.conflict_combo.setCurrentIndex(idx)
+        self.use_subfolder_cb.setChecked(s.use_archive_name_subfolder)
         self.preserve_struct_cb.setChecked(s.preserve_folder_structure)
         self.empty_folders_cb.setChecked(s.create_empty_folders)
         self._reload_recent_combo()
+        self._update_effective_dest_label()
 
     def _reload_recent_combo(self) -> None:
         s = self.settings_service.get_settings()
@@ -405,12 +443,15 @@ class ArchiveExplorerPage(QWidget):
         self.recent_combo.addItem("Recent URLs…", None)
         for item in s.recent_urls:
             label = f"{item.get('display_name', '')} — {item.get('display_url', '')}"
+            if len(label) > 80:
+                label = label[:77] + "…"
             if item.get("requires_fresh_url") == "1":
                 label += " (re-enter signed URL)"
             self.recent_combo.addItem(label, item)
         self.recent_combo.blockSignals(False)
 
-    def set_url_and_open(self, url: str) -> None:
+    def set_url_and_open(self, url: str, attach_record: Optional[DownloadSessionRecord] = None) -> None:
+        self._pending_attach_record = attach_record
         self.url_input.setText(url)
         self._open_clicked()
 
@@ -435,14 +476,6 @@ class ArchiveExplorerPage(QWidget):
         self.url_input.clear()
         self.url_feedback.setVisible(False)
 
-    def _on_url_text_changed(self, text: str) -> None:
-        if not text.strip():
-            self.url_feedback.setVisible(False)
-            return
-        ok, _norm, err = validate_http_url(text)
-        self.url_feedback.setVisible(not ok)
-        self.url_feedback.setText(err if not ok else "")
-
     def _open_clicked(self) -> None:
         url = self.url_input.text().strip()
         ok, norm, err = validate_http_url(url)
@@ -451,6 +484,7 @@ class ArchiveExplorerPage(QWidget):
             self.url_feedback.setVisible(True)
             return
         self.error_panel.setVisible(False)
+        self.attach_banner.setVisible(False)
         self.open_progress_panel.setVisible(True)
         self.open_btn.setEnabled(False)
         self.open_stage_label.setText("1. Validating URL…")
@@ -460,6 +494,14 @@ class ArchiveExplorerPage(QWidget):
             on_success=self._bridge.opened.emit,
             on_error=self._bridge.failed.emit,
         )
+
+    def _on_url_text_changed(self, text: str) -> None:
+        if not text.strip():
+            self.url_feedback.setVisible(False)
+            return
+        ok, _norm, err = validate_http_url(text)
+        self.url_feedback.setVisible(not ok)
+        self.url_feedback.setText(err if not ok else "")
 
     def _on_open_stage(self, stage_key: str, msg: str) -> None:
         stage_map = dict(_OPEN_STAGES)
@@ -472,14 +514,16 @@ class ArchiveExplorerPage(QWidget):
         self.open_btn.setEnabled(True)
         self._reload_recent_combo()
 
-        self.sum_name.setText(f"<b>{archive.display_name}</b>")
+        disp = archive.display_name if len(archive.display_name) <= 48 else archive.display_name[:45] + "…"
+        self.sum_name.setText(f"<b>{disp}</b>")
+        self.sum_name.setToolTip(archive.display_name)
         self.sum_host.setText(f"Host: {archive.host or '—'}")
         self.sum_host.setToolTip(archive.source_url_redacted)
         self.sum_size.setText(
             f"Archive size: {human_size(archive.archive_size) if archive.archive_size is not None else 'Unknown'}"
         )
         self.sum_counts.setText(
-            f"Entries: {archive.total_entries:,} ({archive.file_count:,} files, {archive.folder_count:,} folders)"
+            f"Files: {archive.file_count:,} ({archive.folder_count:,} folders)"
         )
         z64 = "Yes" if archive.zip64 is True else ("No" if archive.zip64 is False else "Unknown")
         self.sum_zip64.setText(f"ZIP64: {z64}")
@@ -492,10 +536,11 @@ class ArchiveExplorerPage(QWidget):
         self.sum_validated.setText(f"Validated: {archive.validated_at.split('T')[-1]}")
 
         self._table_model.set_entries(archive.entries)
-        self._tree_model.set_entries(archive.display_name, archive.entries)
+        self._tree_model.set_entries(disp, archive.entries)
         self.tree_view.expandToDepth(0)
 
-        exts = sorted({e.extension for e in archive.entries if e.extension})
+        # Populate extension filter ONLY with file types that actually exist in this archive (no folders)
+        exts = sorted({e.extension for e in archive.entries if not e.is_dir and e.extension})
         self.ext_combo.blockSignals(True)
         self.ext_combo.clear()
         self.ext_combo.addItem("All Types")
@@ -504,16 +549,63 @@ class ArchiveExplorerPage(QWidget):
         self.ext_combo.blockSignals(False)
 
         self._proxy_model.set_filters(search_text="", extension_filter="All Types", folder_prefix="", selected_only=False)
+        self._update_effective_dest_label()
         self._on_model_selection_changed()
+
+        # Check explicit history attach request or matching prior session
+        if self._pending_attach_record is not None:
+            rec = self._pending_attach_record
+            self._pending_attach_record = None
+            self._matched_history_record = rec
+            self._apply_matched_history_attachment()
+        elif self.history_service is not None:
+            matches = self.history_service.find_matching_sessions(archive.identity, archive.display_name)
+            incomplete = [m for m in matches if m.state != "completed" or m.failed_count > 0]
+            if incomplete:
+                self._matched_history_record = incomplete[0]
+                rec = incomplete[0]
+                self.attach_lbl.setText(
+                    f"Matching prior session found ({rec.completed_count}/{rec.total_selected} completed) "
+                    f"in <b>{rec.destination_dir}</b>."
+                )
+                self.attach_banner.setVisible(True)
+
         self.archive_loaded.emit(archive)
         if archive.warnings:
             self.notify.emit("; ".join(archive.warnings), "warning")
         else:
-            self.notify.emit(f"Opened {archive.display_name} ({archive.file_count:,} files).", "success")
+            self.notify.emit(f"Opened {disp} ({archive.file_count:,} files).", "success")
+
+    def _apply_matched_history_attachment(self) -> None:
+        rec = self._matched_history_record
+        arc = self._current_archive
+        if rec is None or arc is None:
+            return
+        self.attach_banner.setVisible(False)
+        self.dest_input.setText(rec.destination_dir)
+        # Re-select entries from that session (prioritizing unfinished/failed, or full set so verified files reuse)
+        unfinished_ids = {
+            eid for eid, f in rec.files.items()
+            if f.status != "completed"
+        }
+        target_ids = unfinished_ids or set(rec.selected_entry_ids)
+        valid_ids = {e.entry_id for e in arc.entries if not e.is_dir}
+        to_select = target_ids & valid_ids
+        if not to_select:
+            # Fallback by path if entry_ids changed across re-pack
+            unfinished_paths = {f.path for f in rec.files.values() if f.status != "completed"}
+            to_select = {e.entry_id for e in arc.entries if not e.is_dir and e.filename in unfinished_paths}
+        if to_select:
+            self._bulk_set_checked_ids(to_select, "Attaching prior session selection…")
+        self.notify.emit(
+            f"Attached destination {rec.destination_dir} with {len(to_select):,} unfinished file(s) selected.",
+            "info",
+        )
 
     def _on_archive_open_failed(self, mapped: MappedError) -> None:
         self.open_progress_panel.setVisible(False)
         self.open_btn.setEnabled(True)
+        self._pending_attach_record = None
         self.error_title_lbl.setText(f"<b>[{mapped.code}] {mapped.title}:</b> {mapped.message}")
         self.error_detail_text.setPlainText(mapped.detail or mapped.message)
         self.error_details_btn.setChecked(False)
@@ -536,19 +628,63 @@ class ArchiveExplorerPage(QWidget):
         self._set_folder_filter(folder_path)
 
     def _on_tree_check_toggled(self, entry_ids: list[str], checked: bool) -> None:
-        self._table_model.set_entries_checked(entry_ids, checked)
+        if len(entry_ids) > 300:
+            self._run_with_busy_indicator(
+                f"Updating selection for {len(entry_ids):,} file(s)…",
+                lambda: self._table_model.set_entries_checked(entry_ids, checked),
+            )
+        else:
+            self._table_model.set_entries_checked(entry_ids, checked)
+
+    def _run_with_busy_indicator(self, label: str, fn) -> None:
+        self.open_stage_label.setText(label)
+        self.open_progress_panel.setVisible(True)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        QApplication.processEvents()
+        try:
+            fn()
+        finally:
+            QApplication.restoreOverrideCursor()
+            self.open_progress_panel.setVisible(False)
+            QApplication.processEvents()
+
+    def _bulk_set_checked_ids(self, ids: set[str], label: str) -> None:
+        if len(ids) > 300 or self._table_model.rowCount() > 1000:
+            self._run_with_busy_indicator(label, lambda: self._table_model.set_checked_ids(ids))
+        else:
+            self._table_model.set_checked_ids(ids)
+
+    def _effective_destination_dir(self) -> str:
+        raw = self.dest_input.text().strip()
+        if not raw:
+            return ""
+        head = self._current_archive.head_folder_name if self._current_archive else ""
+        return resolve_archive_destination(raw, head, self.use_subfolder_cb.isChecked())
+
+    def _update_effective_dest_label(self) -> None:
+        eff = self._effective_destination_dir()
+        if eff and self._current_archive and self.use_subfolder_cb.isChecked():
+            self.effective_dest_lbl.setText(f"→ …/{os.path.basename(eff)}")
+            self.effective_dest_lbl.setToolTip(f"Effective output folder: {eff}")
+        else:
+            self.effective_dest_lbl.setText("")
+            self.effective_dest_lbl.setToolTip(eff)
 
     def _on_model_selection_changed(self) -> None:
+        # Fast O(N) in-memory updates ONLY (never touch disk on selection change!)
         checked = self._table_model.checked_ids()
         self._tree_model.sync_checked_ids(checked)
         selected_entries = self._table_model.checked_entries()
         file_entries = [e for e in selected_entries if not e.is_dir]
         total_bytes = sum(e.file_size for e in file_entries)
         self.selection_summary_lbl.setText(
-            f"Selected: {len(file_entries):,} file(s) ({len(selected_entries):,} total) — {human_size(total_bytes)}"
+            f"Selected: {len(file_entries):,} file(s) — {human_size(total_bytes)}"
         )
         self.start_extract_btn.setEnabled(bool(selected_entries) and self._current_archive is not None)
-        self._run_preflight_summary()
+        if selected_entries:
+            self.preflight_lbl.setText("Ready (click Check Conflicts to scan disk)")
+        else:
+            self.preflight_lbl.setText("")
 
     def _on_table_current_changed(self, current, _prev) -> None:
         if not current.isValid():
@@ -574,35 +710,49 @@ class ArchiveExplorerPage(QWidget):
 
     def _visible_entry_ids(self) -> list[str]:
         ids: list[str] = []
-        for row in range(self._proxy_model.rowCount()):
-            idx = self._proxy_model.index(row, ArchiveTableModel.COL_CHECK)
-            eid = idx.data(ArchiveTableModel.ENTRY_ID_ROLE)
-            if eid:
-                ids.append(eid)
+        proxy = self._proxy_model
+        model = self._table_model
+        for row in range(proxy.rowCount()):
+            src_row = proxy.mapToSource(proxy.index(row, 0)).row()
+            entry = model.entry_at(src_row)
+            if entry is not None:
+                ids.append(entry.entry_id)
         return ids
 
     def _select_visible(self) -> None:
-        self._table_model.set_entries_checked(self._visible_entry_ids(), True)
+        def _do():
+            ids = self._visible_entry_ids()
+            self._table_model.set_entries_checked(ids, True)
+        if self._proxy_model.rowCount() > 300:
+            self._run_with_busy_indicator(f"Selecting {self._proxy_model.rowCount():,} visible file(s)…", _do)
+        else:
+            _do()
 
     def _select_all(self) -> None:
         if self._current_archive:
-            self._table_model.set_checked_ids({e.entry_id for e in self._current_archive.entries})
+            file_ids = {e.entry_id for e in self._current_archive.entries if not e.is_dir}
+            self._bulk_set_checked_ids(file_ids, f"Selecting all {len(file_ids):,} file(s)…")
 
     def _clear_selection(self) -> None:
-        self._table_model.set_checked_ids(set())
+        self._bulk_set_checked_ids(set(), "Clearing selection…")
 
     def _invert_selection(self) -> None:
         if not self._current_archive:
             return
-        cur = self._table_model.checked_ids()
-        visible = set(self._visible_entry_ids())
-        new_checked = set(cur)
-        for eid in visible:
-            if eid in new_checked:
-                new_checked.remove(eid)
-            else:
-                new_checked.add(eid)
-        self._table_model.set_checked_ids(new_checked)
+        def _do():
+            cur = self._table_model.checked_ids()
+            visible = set(self._visible_entry_ids())
+            new_checked = set(cur)
+            for eid in visible:
+                if eid in new_checked:
+                    new_checked.remove(eid)
+                else:
+                    new_checked.add(eid)
+            self._table_model.set_checked_ids(new_checked)
+        if self._proxy_model.rowCount() > 300:
+            self._run_with_busy_indicator("Inverting visible selection…", _do)
+        else:
+            _do()
 
     def _select_by_size_range(self) -> None:
         if not self._current_archive:
@@ -614,7 +764,13 @@ class ArchiveExplorerPage(QWidget):
                 e.entry_id for e in self._current_archive.entries
                 if not e.is_dir and e.file_size >= lo and (hi is None or e.file_size <= hi)
             ]
-            self._table_model.set_entries_checked(matching, True)
+            if len(matching) > 300:
+                self._run_with_busy_indicator(
+                    f"Selecting {len(matching):,} matching file(s)…",
+                    lambda: self._table_model.set_entries_checked(matching, True),
+                )
+            else:
+                self._table_model.set_entries_checked(matching, True)
 
     def _select_by_file_type(self) -> None:
         if not self._current_archive:
@@ -628,7 +784,13 @@ class ArchiveExplorerPage(QWidget):
                 e.entry_id for e in self._current_archive.entries
                 if not e.is_dir and e.extension == choice
             ]
-            self._table_model.set_entries_checked(matching, True)
+            if len(matching) > 300:
+                self._run_with_busy_indicator(
+                    f"Selecting {len(matching):,} {choice} file(s)…",
+                    lambda: self._table_model.set_entries_checked(matching, True),
+                )
+            else:
+                self._table_model.set_entries_checked(matching, True)
 
     def _focused_entry(self) -> Optional[ArchiveEntryModel]:
         cur = self.table_view.currentIndex()
@@ -664,33 +826,43 @@ class ArchiveExplorerPage(QWidget):
         chosen = QFileDialog.getExistingDirectory(self, "Select Destination Folder", self.dest_input.text())
         if chosen:
             self.dest_input.setText(chosen)
-            self._run_preflight_summary()
 
-    def _run_preflight_summary(self) -> None:
+    def _run_async_preflight(self) -> None:
         if self._current_archive is None:
-            self.preflight_lbl.setText("")
             return
         selected = self._table_model.checked_entries()
         if not selected:
             self.preflight_lbl.setText("")
             return
-        res = self.download_service.check_preflight(
-            self._current_archive,
-            selected,
-            self.dest_input.text().strip(),
-            preserve_structure=self.preserve_struct_cb.isChecked(),
-            create_empty_folders=self.empty_folders_cb.isChecked(),
-        )
+        arc = self._current_archive
+        dest = self._effective_destination_dir()
+        preserve = self.preserve_struct_cb.isChecked()
+        empty_dirs = self.empty_folders_cb.isChecked()
+        self.preflight_lbl.setText(f"Checking conflicts for {len(selected):,} file(s)…")
+        self.check_conflicts_btn.setEnabled(False)
+
+        def _work():
+            res = self.download_service.check_preflight(
+                arc, selected, dest,
+                preserve_structure=preserve,
+                create_empty_folders=empty_dirs,
+            )
+            self._bridge.preflight_done.emit(res)
+
+        self._preflight_pool.submit(_work)
+
+    def _on_preflight_done(self, res: PreflightResult) -> None:
+        self.check_conflicts_btn.setEnabled(True)
         parts: list[str] = []
         if res.errors:
             parts.append(f"Blocked: {res.errors[0]}")
         if res.destination_conflicts:
-            parts.append(f"{len(res.destination_conflicts)} existing destination conflict(s)")
+            parts.append(f"{len(res.destination_conflicts):,} existing destination conflict(s)")
         if res.duplicate_collisions:
-            parts.append(f"{len(res.duplicate_collisions)} duplicate path collision(s)")
+            parts.append(f"{len(res.duplicate_collisions):,} duplicate path collision(s)")
         if res.warnings:
             parts.append(res.warnings[0])
-        self.preflight_lbl.setText(" | ".join(parts) if parts else "Ready to extract")
+        self.preflight_lbl.setText(" | ".join(parts) if parts else "No destination conflicts found")
 
     def _start_extraction(self) -> None:
         if self._current_archive is None:
@@ -698,25 +870,43 @@ class ArchiveExplorerPage(QWidget):
         selected = self._table_model.checked_entries()
         if not selected:
             return
+        # If create_empty_folders is checked, include directory entries belonging to selected folders or all dirs
+        if self.empty_folders_cb.isChecked():
+            selected_ids = {e.entry_id for e in selected}
+            selected_dirs = [e for e in self._current_archive.entries if e.is_dir and e.entry_id not in selected_ids]
+            selected = list(selected) + selected_dirs
+
         s = self.settings_service.get_settings()
-        dest = self.dest_input.text().strip()
-        if s.ask_destination_each_session or not dest:
-            chosen = QFileDialog.getExistingDirectory(self, "Confirm Extraction Destination", dest or s.default_output_dir)
+        base_dest = self.dest_input.text().strip()
+        if s.ask_destination_each_session or not base_dest:
+            chosen = QFileDialog.getExistingDirectory(self, "Confirm Extraction Destination", base_dest or s.default_output_dir)
             if not chosen:
                 return
-            dest = chosen
-            self.dest_input.setText(dest)
+            base_dest = chosen
+            self.dest_input.setText(base_dest)
+
+        dest = resolve_archive_destination(
+            base_dest,
+            self._current_archive.head_folder_name,
+            self.use_subfolder_cb.isChecked(),
+        )
 
         preserve = self.preserve_struct_cb.isChecked()
         empty_dirs = self.empty_folders_cb.isChecked()
         policy = str(self.conflict_combo.currentData() or "ask")
-        res = self.download_service.check_preflight(
-            self._current_archive,
-            selected,
-            dest,
-            preserve_structure=preserve,
-            create_empty_folders=empty_dirs,
+
+        res_box: dict[str, PreflightResult] = {}
+        self._run_with_busy_indicator(
+            f"Checking destination & preparing {len(selected):,} item(s)…",
+            lambda: res_box.__setitem__(
+                "res",
+                self.download_service.check_preflight(
+                    self._current_archive, selected, dest,
+                    preserve_structure=preserve, create_empty_folders=empty_dirs,
+                ),
+            ),
         )
+        res = res_box["res"]
         if not res.ok:
             QMessageBox.warning(self, "Cannot Start Extraction", "\n".join(res.errors))
             return
@@ -725,11 +915,11 @@ class ArchiveExplorerPage(QWidget):
             summary_lines = []
             if res.destination_conflicts:
                 summary_lines.append(
-                    f"• {len(res.destination_conflicts)} file(s) already exist at the destination (Policy: {policy})."
+                    f"• {len(res.destination_conflicts):,} file(s) already exist at destination (Policy: {policy})."
                 )
             if res.duplicate_collisions:
                 summary_lines.append(
-                    f"• {len(res.duplicate_collisions)} selected entry(ies) map to the same output path."
+                    f"• {len(res.duplicate_collisions):,} selected entry(ies) map to the same output path."
                 )
             for w in res.warnings:
                 summary_lines.append(f"• {w}")

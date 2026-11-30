@@ -1,4 +1,4 @@
-"""Structured settings model, schema metadata, and backend validation."""
+"""Structured settings model, schema metadata, presets, and backend validation."""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
@@ -26,6 +26,8 @@ class SettingSpec:
     min_val: Any = None
     max_val: Any = None
     choices: tuple[str, ...] = ()
+    presets: tuple[tuple[str, int], ...] = ()
+    unit_multipliers: tuple[tuple[str, int], ...] = ()  # e.g. (("KB", 1), ("MB", 1024)) relative to stored base unit
     scope: str = "Global"  # "Global" | "Per-session"
     applies_to_existing: bool = False
     restart_required: bool = False
@@ -44,6 +46,20 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         choices=("system", "light", "dark"), scope="Global", applies_to_existing=True,
         description="Follow OS theme or force Light/Dark palette across all windows.",
     ),
+    "font_size_pt": SettingSpec(
+        "font_size_pt", "Interface font size", "General", "int", "pt", 10,
+        min_val=8, max_val=18,
+        presets=(("9 pt (Compact)", 9), ("10 pt (Recommended)", 10), ("11 pt (Comfortable)", 11), ("12 pt (Large)", 12), ("14 pt (Extra Large)", 14)),
+        scope="Global", applies_to_existing=True,
+        description="Base application font size in points.",
+    ),
+    "ui_scale_pct": SettingSpec(
+        "ui_scale_pct", "GUI scaling", "General", "int", "%", 100,
+        min_val=80, max_val=200,
+        presets=(("100% (System / Native — Recommended)", 100), ("110%", 110), ("125%", 125), ("150%", 150), ("175%", 175)),
+        scope="Global", applies_to_existing=False, restart_required=True,
+        description="Scale factor applied on startup (100% uses OS display scaling).",
+    ),
     "restore_workspace": SettingSpec(
         "restore_workspace", "Restore previous workspace", "General", "bool", "", True,
         scope="Global", applies_to_existing=False,
@@ -61,13 +77,20 @@ SETTING_SPECS: dict[str, SettingSpec] = {
     ),
     "max_recent_urls": SettingSpec(
         "max_recent_urls", "Recent URL history limit", "General", "int", "items", 15,
-        min_val=0, max_val=50, scope="Global", applies_to_existing=True,
+        min_val=0, max_val=50,
+        presets=(("0 (Disabled)", 0), ("10 items", 10), ("15 items (Recommended)", 15), ("25 items", 25), ("50 items", 50)),
+        scope="Global", applies_to_existing=True,
         description="Maximum number of recent archive URLs kept in the dropdown.",
     ),
     "default_output_dir": SettingSpec(
         "default_output_dir", "Default output folder", "Output", "str", "path",
         default_output_directory(), scope="Per-session", applies_to_existing=False,
         description="Default destination directory for newly created extraction sessions.",
+    ),
+    "use_archive_name_subfolder": SettingSpec(
+        "use_archive_name_subfolder", "Use archive name as head folder", "Output", "bool", "", True,
+        scope="Per-session", applies_to_existing=False,
+        description="Extract into <destination>/<archive_name>/ so each archive stays organized and resumable even if signed URLs change.",
     ),
     "ask_destination_each_session": SettingSpec(
         "ask_destination_each_session", "Ask destination before starting", "Output", "bool", "", False,
@@ -101,7 +124,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
     ),
     "low_disk_space_warn_mb": SettingSpec(
         "low_disk_space_warn_mb", "Low disk-space warning threshold", "Output", "int", "MB", 500,
-        min_val=0, max_val=102400, scope="Per-session", applies_to_existing=False,
+        min_val=0, max_val=102400,
+        presets=(("0 MB (Off)", 0), ("250 MB", 250), ("500 MB (Recommended)", 500), ("1 GB", 1024), ("5 GB", 5120)),
+        unit_multipliers=(("MB", 1), ("GB", 1024)),
+        scope="Per-session", applies_to_existing=False,
         description="Warn before extraction if free destination space is below threshold (0 disables).",
     ),
     "parallel_enabled": SettingSpec(
@@ -111,63 +137,87 @@ SETTING_SPECS: dict[str, SettingSpec] = {
     ),
     "max_workers": SettingSpec(
         "max_workers", "Maximum worker threads", "Performance", "int", "threads", 6,
-        min_val=1, max_val=32, scope="Per-session", applies_to_existing=False,
+        min_val=1, max_val=32,
+        presets=(("1 thread (Sequential)", 1), ("4 threads (Gentle)", 4), ("6 threads (Popular / Recommended)", 6), ("8 threads (Fast)", 8), ("12 threads (High-Speed)", 12), ("16 threads (Max Parallel)", 16)),
+        scope="Per-session", applies_to_existing=False,
         description="Concurrent worker threads used when parallel extraction is enabled.",
     ),
     "batch_enabled": SettingSpec(
         "batch_enabled", "Batch adjacent small entries", "Performance", "bool", "", True,
         scope="Per-session", applies_to_existing=False,
-        description="Combine nearby small entries into fewer HTTP Range requests.",
+        description="Pre-plan and combine nearby small entries into fewer HTTP Range requests.",
     ),
     "max_batch_span_mb": SettingSpec(
         "max_batch_span_mb", "Maximum batch span", "Performance", "int", "MB", 32,
-        min_val=1, max_val=128, scope="Per-session", applies_to_existing=False, advanced=True,
+        min_val=1, max_val=128,
+        presets=(("8 MB (Low Memory)", 8), ("16 MB", 16), ("32 MB (Recommended)", 32), ("64 MB (Large Batches)", 64), ("128 MB", 128)),
+        scope="Per-session", applies_to_existing=False, advanced=True,
         description="Upper byte span for a single batched range request.",
     ),
     "chunk_size_kb": SettingSpec(
         "chunk_size_kb", "Network read chunk size", "Performance", "int", "KB", 2048,
-        min_val=64, max_val=8192, scope="Per-session", applies_to_existing=False, advanced=True,
+        min_val=64, max_val=8192,
+        presets=(("256 KB", 256), ("512 KB", 512), ("1 MB", 1024), ("2 MB (Recommended)", 2048), ("4 MB (High Throughput)", 4096)),
+        unit_multipliers=(("KB", 1), ("MB", 1024)),
+        scope="Per-session", applies_to_existing=False, advanced=True,
         description="Streaming buffer size for reading HTTP range responses.",
     ),
     "speed_limit_mb_s": SettingSpec(
-        "speed_limit_mb_s", "Bandwidth speed limit (0 = unlimited)", "Performance", "int", "MB/s", 0,
-        min_val=0, max_val=1000, scope="Per-session", applies_to_existing=False,
-        description="Optional aggregate download rate cap in MB/s.",
+        "speed_limit_mb_s", "Bandwidth speed limit", "Performance", "int", "MB/s", 0,
+        min_val=0, max_val=1000,
+        presets=(("Unlimited (0 MB/s)", 0), ("5 MB/s", 5), ("10 MB/s", 10), ("25 MB/s", 25), ("50 MB/s", 50), ("100 MB/s", 100)),
+        scope="Per-session", applies_to_existing=False,
+        description="Optional aggregate download rate cap in MB/s (0 = unlimited).",
     ),
     "max_retries": SettingSpec(
         "max_retries", "Retry attempts per range", "Performance", "int", "retries", 3,
-        min_val=0, max_val=10, scope="Per-session", applies_to_existing=False, advanced=True,
+        min_val=0, max_val=10,
+        presets=(("0 (No retry)", 0), ("1 retry", 1), ("3 retries (Recommended)", 3), ("5 retries (Flaky network)", 5), ("10 retries", 10)),
+        scope="Per-session", applies_to_existing=False, advanced=True,
         description="Automatic retry count for transient HTTP/network failures.",
     ),
     "connect_timeout_s": SettingSpec(
-        "connect_timeout_s", "Connection timeout", "Performance", "int", "seconds", 15,
-        min_val=3, max_val=120, scope="Per-session", applies_to_existing=False, advanced=True,
+        "connect_timeout_s", "Connection timeout", "Performance", "int", "s", 15,
+        min_val=3, max_val=120,
+        presets=(("5 s (Fast fail)", 5), ("15 s (Recommended)", 15), ("30 s (Slow host)", 30), ("60 s", 60)),
+        scope="Per-session", applies_to_existing=False, advanced=True,
         description="Maximum wait time when establishing TCP/TLS connection.",
     ),
     "read_timeout_s": SettingSpec(
-        "read_timeout_s", "Read timeout", "Performance", "int", "seconds", 60,
-        min_val=5, max_val=300, scope="Per-session", applies_to_existing=False, advanced=True,
+        "read_timeout_s", "Read timeout", "Performance", "int", "s", 60,
+        min_val=5, max_val=300,
+        presets=(("15 s", 15), ("30 s", 30), ("60 s (Recommended)", 60), ("120 s (Slow CDN)", 120), ("300 s", 300)),
+        unit_multipliers=(("s", 1), ("min", 60)),
+        scope="Per-session", applies_to_existing=False, advanced=True,
         description="Maximum idle wait time between incoming HTTP data chunks.",
     ),
     "batch_memory_limit_mb": SettingSpec(
         "batch_memory_limit_mb", "Spool memory limit (Zstandard)", "Performance", "int", "MB", 8,
-        min_val=1, max_val=128, scope="Per-session", applies_to_existing=False, advanced=True,
+        min_val=1, max_val=128,
+        presets=(("4 MB", 4), ("8 MB (Recommended)", 8), ("16 MB", 16), ("32 MB", 32), ("64 MB", 64)),
+        scope="Per-session", applies_to_existing=False, advanced=True,
         description="In-memory spool threshold before spilling Zstandard member data to temp file.",
     ),
     "max_member_output_gb": SettingSpec(
         "max_member_output_gb", "Max output size per file", "Safety", "int", "GB", 50,
-        min_val=1, max_val=500, scope="Per-session", applies_to_existing=False,
-        description="Hard upper bound on decompressed bytes written for any single archive entry.",
+        min_val=1, max_val=500,
+        presets=(("1 GB", 1), ("5 GB", 5), ("10 GB", 10), ("50 GB (Recommended)", 50), ("100 GB", 100), ("250 GB", 250)),
+        scope="Per-session", applies_to_existing=False,
+        description="Hard upper bound on extracted bytes per entry. Known directory sizes are verified directly against this cap.",
     ),
     "max_total_output_gb": SettingSpec(
         "max_total_output_gb", "Max total session output (0 = unlimited)", "Safety", "int", "GB", 0,
-        min_val=0, max_val=2000, scope="Per-session", applies_to_existing=False,
-        description="Hard cap on total bytes extracted within one session.",
+        min_val=0, max_val=2000,
+        presets=(("Unlimited (0 GB)", 0), ("10 GB", 10), ("50 GB", 50), ("100 GB", 100), ("500 GB", 500)),
+        scope="Per-session", applies_to_existing=False,
+        description="Hard cap on total bytes extracted within one session (0 = unlimited).",
     ),
     "max_compression_ratio": SettingSpec(
-        "max_compression_ratio", "Max compression ratio (ZIP bomb guard)", "Safety", "int", "x", 150,
-        min_val=10, max_val=1000, scope="Per-session", applies_to_existing=False,
-        description="Abort extraction if decompressed-to-compressed ratio exceeds this multiplier.",
+        "max_compression_ratio", "Unknown-size compression ratio guard (0 = off)", "Safety", "int", "x", 150,
+        min_val=0, max_val=1000,
+        presets=(("0x (Disabled)", 0), ("50x (Strict)", 50), ("150x (Recommended)", 150), ("300x (Relaxed)", 300), ("500x", 500)),
+        scope="Per-session", applies_to_existing=False,
+        description="Enforced only when uncompressed size is unknown (0 in directory). Known directory sizes are checked against Max output size per file.",
     ),
     "verify_crc": SettingSpec(
         "verify_crc", "Verify CRC32 before commit", "Safety", "bool", "", True,
@@ -176,7 +226,9 @@ SETTING_SPECS: dict[str, SettingSpec] = {
     ),
     "max_concurrent_sessions": SettingSpec(
         "max_concurrent_sessions", "Max concurrent download sessions", "Safety", "int", "sessions", 2,
-        min_val=1, max_val=5, scope="Global", applies_to_existing=True,
+        min_val=1, max_val=5,
+        presets=(("1 session", 1), ("2 sessions (Recommended)", 2), ("3 sessions", 3), ("5 sessions", 5)),
+        scope="Global", applies_to_existing=True,
         description="Cap simultaneous active extraction sessions.",
     ),
 }
@@ -185,12 +237,15 @@ SETTING_SPECS: dict[str, SettingSpec] = {
 @dataclass
 class AppSettings:
     theme: str = "system"
+    font_size_pt: int = 10
+    ui_scale_pct: int = 100
     restore_workspace: bool = True
     notifications_enabled: bool = True
     confirm_exit_active: bool = True
     max_recent_urls: int = 15
 
     default_output_dir: str = field(default_factory=default_output_directory)
+    use_archive_name_subfolder: bool = True
     ask_destination_each_session: bool = False
     preserve_folder_structure: bool = True
     create_empty_folders: bool = False
@@ -236,7 +291,6 @@ class AppSettings:
         obj = cls(**data)
         errors = validate_settings(obj)
         if errors:
-            # Clamp invalid loaded fields back to safe defaults.
             for key in errors:
                 if key in SETTING_SPECS:
                     setattr(obj, key, SETTING_SPECS[key].default)

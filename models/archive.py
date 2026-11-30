@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
+from backend.security import archive_head_folder_name
 from backend.zip_reader import ArchiveInspection
 from models.entry import ArchiveEntryModel
 
@@ -64,6 +65,7 @@ class ArchiveModel:
     state: str
     entries: list[ArchiveEntryModel]
     warnings: list[str] = field(default_factory=list)
+    head_folder_name: str = ""
 
     @property
     def identity(self) -> ArchiveIdentity:
@@ -114,4 +116,5 @@ class ArchiveModel:
             state="Ready",
             entries=entry_models,
             warnings=list(inspection.warnings),
+            head_folder_name=inspection.head_folder_name or archive_head_folder_name(inspection.display_name),
         )

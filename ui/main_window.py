@@ -6,7 +6,7 @@ import threading
 from typing import Optional
 
 from PySide6.QtCore import QByteArray, QObject, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QComboBox, QFrame, QHBoxLayout, QLabel,
     QMainWindow, QMessageBox, QPushButton, QSplitter, QStackedWidget,
@@ -23,6 +23,7 @@ from services.event_bus import EventCoalescingBus
 from services.history_service import HistoryService
 from services.settings_service import SettingsService
 from ui.dialogs.conflict_dialog import ConflictDialog
+from ui.dialogs.help_dialog import HelpDialog
 from ui.dialogs.recovery_dialog import RecoveryDialog
 from ui.pages.archive_explorer_page import ArchiveExplorerPage
 from ui.pages.diagnostics_page import DiagnosticsPage
@@ -93,6 +94,7 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._connect_signals()
+        self._setup_shortcuts()
         self._restore_window_state()
         self._apply_theme_tokens(self.theme_manager.tokens)
 
@@ -121,8 +123,10 @@ class MainWindow(QMainWindow):
         self.brand_lbl.setObjectName("PageTitle")
         self.context_lbl = QLabel("Archive Explorer")
         self.context_lbl.setObjectName("MutedLabel")
+        self.context_lbl.setMinimumWidth(120)
 
         self.quick_theme_combo = QComboBox()
+        self.quick_theme_combo.setMaxVisibleItems(10)
         self.quick_theme_combo.addItem("Theme: System", "system")
         self.quick_theme_combo.addItem("Theme: Light", "light")
         self.quick_theme_combo.addItem("Theme: Dark", "dark")
@@ -130,11 +134,14 @@ class MainWindow(QMainWindow):
         if idx >= 0:
             self.quick_theme_combo.setCurrentIndex(idx)
 
+        self.help_btn = QPushButton("ⓘ Help")
+        self.help_btn.setToolTip("Keyboard shortcuts and feature guide (F1)")
         self.quick_settings_btn = QPushButton("Settings")
         top_layout.addWidget(self.brand_lbl)
         top_layout.addSpacing(12)
         top_layout.addWidget(self.context_lbl, 1)
         top_layout.addWidget(self.quick_theme_combo)
+        top_layout.addWidget(self.help_btn)
         top_layout.addWidget(self.quick_settings_btn)
         outer.addWidget(top_bar)
 
@@ -188,7 +195,7 @@ class MainWindow(QMainWindow):
 
         self.stack = QStackedWidget()
         self.explorer_page = ArchiveExplorerPage(
-            self.archive_service, self.download_service, self.settings_service
+            self.archive_service, self.download_service, self.settings_service, self.history_service
         )
         self.downloads_page = DownloadsPage(self.download_service, self.settings_service)
         self.history_page = HistoryPage(self.history_service)
@@ -218,6 +225,7 @@ class MainWindow(QMainWindow):
 
     def _connect_signals(self) -> None:
         self._nav_group.idClicked.connect(self.navigate_to)
+        self.help_btn.clicked.connect(self._show_help)
         self.quick_settings_btn.clicked.connect(lambda: self.navigate_to(self.PAGE_SETTINGS))
         self.quick_theme_combo.currentIndexChanged.connect(self._on_quick_theme_changed)
 
@@ -229,11 +237,13 @@ class MainWindow(QMainWindow):
         self.downloads_page.notify.connect(self._show_toast)
 
         self.history_page.reopen_url_requested.connect(self._reopen_from_history)
+        self.history_page.attach_resume_requested.connect(self._attach_from_history)
         self.history_page.notify.connect(self._show_toast)
 
         self.diagnostics_page.notify.connect(self._show_toast)
 
         self.settings_page.theme_requested.connect(self._apply_theme_preference)
+        self.settings_page.appearance_changed.connect(self._apply_appearance)
         self.settings_page.notify.connect(self._show_toast)
         self.settings_service.add_listener(self._on_settings_updated)
         self.theme_manager.theme_changed.connect(self._apply_theme_tokens)
@@ -241,6 +251,68 @@ class MainWindow(QMainWindow):
         app = QApplication.instance()
         if app is not None and hasattr(app.styleHints(), "colorSchemeChanged"):
             app.styleHints().colorSchemeChanged.connect(self._on_system_scheme_changed)
+
+    def _setup_shortcuts(self) -> None:
+        QShortcut(QKeySequence("F1"), self, activated=self._show_help)
+        QShortcut(QKeySequence("Ctrl+L"), self, activated=self._focus_url)
+        QShortcut(QKeySequence("Ctrl+O"), self, activated=self._focus_url)
+        QShortcut(QKeySequence("Ctrl+F"), self, activated=self._focus_search)
+        QShortcut(QKeySequence("Ctrl+E"), self, activated=self._shortcut_extract)
+        QShortcut(QKeySequence("F5"), self, activated=self._shortcut_refresh)
+        QShortcut(QKeySequence("Ctrl+1"), self, activated=lambda: self.navigate_to(self.PAGE_EXPLORER))
+        QShortcut(QKeySequence("Ctrl+2"), self, activated=lambda: self.navigate_to(self.PAGE_DOWNLOADS))
+        QShortcut(QKeySequence("Ctrl+3"), self, activated=lambda: self.navigate_to(self.PAGE_HISTORY))
+        QShortcut(QKeySequence("Ctrl+4"), self, activated=lambda: self.navigate_to(self.PAGE_DIAGNOSTICS))
+        QShortcut(QKeySequence("Ctrl+5"), self, activated=lambda: self.navigate_to(self.PAGE_SETTINGS))
+        QShortcut(QKeySequence("Ctrl+A"), self, activated=self._shortcut_select_visible)
+        QShortcut(QKeySequence("Ctrl+Shift+A"), self, activated=self._shortcut_clear_selection)
+        QShortcut(QKeySequence("Space"), self, activated=self._shortcut_toggle_pause)
+
+    def _shortcut_select_visible(self) -> None:
+        if self.stack.currentIndex() == self.PAGE_EXPLORER and not self.explorer_page.url_input.hasFocus() and not self.explorer_page.search_input.hasFocus():
+            self.explorer_page._select_visible()
+
+    def _shortcut_clear_selection(self) -> None:
+        if self.stack.currentIndex() == self.PAGE_EXPLORER:
+            self.explorer_page._clear_selection()
+
+    def _shortcut_toggle_pause(self) -> None:
+        if self.stack.currentIndex() == self.PAGE_DOWNLOADS and not self.downloads_page.search_input.hasFocus():
+            if self.downloads_page.pause_btn.isEnabled():
+                self.downloads_page._pause_clicked()
+            elif self.downloads_page.resume_btn.isEnabled():
+                self.downloads_page._resume_clicked()
+
+    def _show_help(self) -> None:
+        HelpDialog(self).exec()
+
+    def _focus_url(self) -> None:
+        self.navigate_to(self.PAGE_EXPLORER)
+        self.explorer_page.url_input.setFocus()
+        self.explorer_page.url_input.selectAll()
+
+    def _focus_search(self) -> None:
+        if self.stack.currentIndex() == self.PAGE_DOWNLOADS:
+            self.downloads_page.search_input.setFocus()
+        elif self.stack.currentIndex() == self.PAGE_DIAGNOSTICS:
+            self.diagnostics_page.log_search.setFocus()
+        else:
+            self.navigate_to(self.PAGE_EXPLORER)
+            self.explorer_page.search_input.setFocus()
+
+    def _shortcut_extract(self) -> None:
+        if self.stack.currentIndex() == self.PAGE_EXPLORER and self.explorer_page.start_extract_btn.isEnabled():
+            self.explorer_page._start_extraction()
+
+    def _shortcut_refresh(self) -> None:
+        if self.stack.currentIndex() == self.PAGE_HISTORY:
+            self.history_page.refresh()
+        elif self.stack.currentIndex() == self.PAGE_DIAGNOSTICS:
+            self.diagnostics_page.refresh()
+
+    @staticmethod
+    def _short_label(text: str, max_len: int = 48) -> str:
+        return text if len(text) <= max_len else text[: max_len - 3] + "…"
 
     def navigate_to(self, page_index: int) -> None:
         if 0 <= page_index < self.stack.count():
@@ -250,7 +322,7 @@ class MainWindow(QMainWindow):
                 btn.setChecked(True)
             names = ["Archive Explorer", "Downloads", "History", "Diagnostics", "Settings"]
             arc = self.explorer_page._current_archive
-            prefix = f"{arc.display_name} — " if arc else ""
+            prefix = f"{self._short_label(arc.display_name)} — " if arc else ""
             self.context_lbl.setText(f"{prefix}{names[page_index]}")
             if page_index == self.PAGE_HISTORY:
                 self.history_page.refresh()
@@ -263,7 +335,7 @@ class MainWindow(QMainWindow):
 
     def _on_archive_loaded(self, archive: ArchiveModel) -> None:
         self.diagnostics_service.set_current_archive(archive)
-        self.context_lbl.setText(f"{archive.display_name} — Archive Explorer")
+        self.context_lbl.setText(f"{self._short_label(archive.display_name)} — Archive Explorer")
 
     def _on_extraction_started(self, session_id: str) -> None:
         self.downloads_page.set_active_session(session_id)
@@ -277,6 +349,10 @@ class MainWindow(QMainWindow):
     def _reopen_from_history(self, url: str) -> None:
         self.navigate_to(self.PAGE_EXPLORER)
         self.explorer_page.set_url_and_open(url)
+
+    def _attach_from_history(self, url: str, rec: DownloadSessionRecord) -> None:
+        self.navigate_to(self.PAGE_EXPLORER)
+        self.explorer_page.set_url_and_open(url, attach_record=rec)
 
     def _on_settings_updated(self, _settings) -> None:
         self._update_sidebar_output()
@@ -305,6 +381,11 @@ class MainWindow(QMainWindow):
             self.quick_theme_combo.blockSignals(True)
             self.quick_theme_combo.setCurrentIndex(idx)
             self.quick_theme_combo.blockSignals(False)
+
+    def _apply_appearance(self, pref: str, font_size_pt: int) -> None:
+        app = QApplication.instance()
+        if app is not None:
+            self.theme_manager.apply(app, pref, font_size_pt=font_size_pt)
 
     def _on_system_scheme_changed(self, _scheme) -> None:
         if self.theme_manager.preference == "system":

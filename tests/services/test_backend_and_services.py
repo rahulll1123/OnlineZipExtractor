@@ -316,3 +316,77 @@ def test_readonly_app_dir_falls_back_to_user_profile(monkeypatch, tmp_path):
     assert resolved.is_portable is False
     assert resolved.data_dir == str(tmp_path / "user_profile_data")
     assert "Access denied" in resolved.fallback_reason
+
+
+def test_content_disposition_head_folder_and_history_grouping(range_server, tmp_path):
+    zip_data = build_zip_bytes([("readme.txt", b"Hello", zipfile.ZIP_DEFLATED)])
+    url = range_server.add_route(
+        "/ag1.eyJhcyl6MTMzMzUsImMiOjTV",
+        zip_data,
+        content_disposition='attachment; filename="WallpaperPack-v2.zip"',
+    )
+    insp = inspect_remote_zip(url)
+    assert insp.display_name == "WallpaperPack-v2.zip"
+    assert insp.head_folder_name == "WallpaperPack-v2"
+
+    from services.download_service import resolve_archive_destination
+    assert resolve_archive_destination(str(tmp_path), insp.head_folder_name, True) == str(tmp_path / "WallpaperPack-v2")
+    # Avoid double-nesting if destination already ends with head folder
+    assert resolve_archive_destination(str(tmp_path / "WallpaperPack-v2"), insp.head_folder_name, True) == str(tmp_path / "WallpaperPack-v2")
+
+    # Grouping repeated sessions for same archive/link
+    paths = resolve_data_paths(str(tmp_path / "data"))
+    bus = EventCoalescingBus()
+    settings_svc = SettingsService(paths, SettingsStore(paths.settings_file))
+    hist_store = HistoryStore(paths.history_file)
+    hist_svc = HistoryService(hist_store)
+    dl_svc = DownloadService(paths, settings_svc, hist_store, bus)
+
+    arc = ArchiveModel.from_inspection("arc-cd", url, insp)
+    s1 = dl_svc.create_session(arc, [e.entry_id for e in arc.entries], str(tmp_path / "WallpaperPack-v2"), conflict_policy="overwrite")
+    s2 = dl_svc.create_session(arc, [e.entry_id for e in arc.entries], str(tmp_path / "WallpaperPack-v2"), conflict_policy="overwrite")
+    groups = hist_svc.grouped_sessions()
+    assert len(groups) == 1
+    assert len(groups[0][1]) == 2
+    assert {s1.session_id, s2.session_id} == {r.session_id for r in groups[0][1]}
+
+
+def test_batch_preplanning_ignores_directories_and_zip_bomb_limits(tmp_path):
+    from backend.downloader import DownloadConfig, _safe_output_limit
+    from backend.zip_reader import ZipEntry
+
+    # 1. User's zip-bomb behavior: known expected_size <= max_uncompressed_member_bytes succeeds even if ratio > 150
+    cfg = DownloadConfig(max_uncompressed_member_bytes=10 * 1024 * 1024, max_compression_ratio=150)
+    assert _safe_output_limit(compressed_size=100, expected_size=500_000, config=cfg) == 500_000
+    # Known expected_size > max_uncompressed_member_bytes is rejected
+    with pytest.raises(ValueError):
+        _safe_output_limit(compressed_size=100, expected_size=20 * 1024 * 1024, config=cfg)
+    # Unknown expected_size == 0 falls back to ratio guard when enabled
+    assert _safe_output_limit(compressed_size=100, expected_size=0, config=cfg) == 15_000
+
+    # 2. Pre-planned batching keeps adjacent small files together even with directory entries in between
+    entries = [
+        ZipEntry("dir1/", 0, 0, 0, True, header_offset=0, raw_span=35, entry_index=0),
+        ZipEntry("dir1/a.txt", 100, 60, 1, False, header_offset=35, raw_span=95, entry_index=1),
+        ZipEntry("dir1/sub/", 0, 0, 0, True, header_offset=130, raw_span=39, entry_index=2),
+        ZipEntry("dir1/sub/b.txt", 120, 70, 2, False, header_offset=169, raw_span=105, entry_index=3),
+    ]
+    sess = DownloadSession(
+        "http://127.0.0.1/test.zip",
+        str(tmp_path),
+        entries,
+        on_progress=lambda *_: None,
+        on_status=lambda *_: None,
+        on_done=lambda *_: None,
+        batching=True,
+        parallel=True,
+        max_workers=4,
+    )
+    sess._use_entry_ids = True
+    jobs = sess._plan_jobs([e.entry_id for e in entries])
+    # Both files must be coalesced into ONE HTTP batch job despite dir1/sub/ sitting at offset 130 between them!
+    file_jobs = [j for j in jobs if not sess._resolve_entry(j[0]).is_dir]
+    assert len(file_jobs) == 1
+    assert len(file_jobs[0]) == 2
+    assert sess.last_plan_summary["requests_saved"] == 1
+    sess.close()

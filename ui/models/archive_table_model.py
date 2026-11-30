@@ -227,6 +227,7 @@ class ArchiveFilterProxyModel(QSortFilterProxyModel):
         self._extension_filter = ""
         self._folder_prefix = ""
         self._selected_only = False
+        self._show_folders = False  # File table shows files only by default; folders live in the tree
         self.setSortRole(ArchiveTableModel.SORT_VALUE_ROLE)
 
     def set_filters(
@@ -236,6 +237,7 @@ class ArchiveFilterProxyModel(QSortFilterProxyModel):
         extension_filter: Optional[str] = None,
         folder_prefix: Optional[str] = None,
         selected_only: Optional[bool] = None,
+        show_folders: Optional[bool] = None,
     ) -> None:
         if search_text is not None:
             self._search_text = search_text.strip().lower()
@@ -245,6 +247,8 @@ class ArchiveFilterProxyModel(QSortFilterProxyModel):
             self._folder_prefix = folder_prefix.strip().replace("\\", "/").strip("/")
         if selected_only is not None:
             self._selected_only = selected_only
+        if show_folders is not None:
+            self._show_folders = show_folders
         if hasattr(self, "beginFilterChange"):
             self.beginFilterChange()
             self.endFilterChange()
@@ -255,6 +259,8 @@ class ArchiveFilterProxyModel(QSortFilterProxyModel):
         model: ArchiveTableModel = self.sourceModel()  # type: ignore[assignment]
         entry = model.entry_at(source_row)
         if entry is None:
+            return False
+        if not self._show_folders and entry.is_dir:
             return False
         if self._selected_only and not entry.checked:
             return False

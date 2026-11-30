@@ -104,6 +104,7 @@ class DiagnosticsPage(QWidget):
         logs_layout = QVBoxLayout(logs_box)
         filter_row = QHBoxLayout()
         self.log_level_combo = QComboBox()
+        self.log_level_combo.setMaxVisibleItems(10)
         self.log_level_combo.addItems(["ALL", "INFO", "WARNING", "ERROR"])
         self.log_search = QLineEdit()
         self.log_search.setPlaceholderText("Filter logs…")

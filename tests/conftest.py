@@ -180,6 +180,8 @@ class LocalRangeServer:
                         self.send_header("ETag", cfg["etag"])
                     if cfg.get("last_modified"):
                         self.send_header("Last-Modified", cfg["last_modified"])
+                    if cfg.get("content_disposition"):
+                        self.send_header("Content-Disposition", cfg["content_disposition"])
                     self.end_headers()
                     self.wfile.write(chunk)
                     return

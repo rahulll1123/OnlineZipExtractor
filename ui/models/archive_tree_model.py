@@ -1,4 +1,4 @@
-"""QAbstractItemModel for archive folder tree with partial-selection check states."""
+"""QAbstractItemModel for archive folder tree with O(N) cached partial-selection check states."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -19,9 +19,11 @@ class FolderTreeNode:
     row_in_parent: int = 0
     children: list["FolderTreeNode"] = field(default_factory=list)
     children_map: dict[str, "FolderTreeNode"] = field(default_factory=dict)
+    direct_entry_ids: list[str] = field(default_factory=list)
     descendant_entry_ids: list[str] = field(default_factory=list)
     file_count: int = 0
     total_size: int = 0
+    cached_check_state: Qt.CheckState = Qt.CheckState.Unchecked
 
 
 class ArchiveTreeModel(QAbstractItemModel):
@@ -35,6 +37,7 @@ class ArchiveTreeModel(QAbstractItemModel):
         self._root = FolderTreeNode(name="Archive", path="")
         self._checked_ids: set[str] = set()
         self._path_to_node: dict[str, FolderTreeNode] = {"": self._root}
+        self._all_nodes: list[FolderTreeNode] = [self._root]
         self._folder_icon = None
 
     def _get_folder_icon(self):
@@ -48,7 +51,7 @@ class ArchiveTreeModel(QAbstractItemModel):
         self.beginResetModel()
         self._root = FolderTreeNode(name=archive_name or "Archive", path="")
         self._path_to_node = {"": self._root}
-        self._checked_ids = {e.entry_id for e in entries if e.checked}
+        self._checked_ids = {e.entry_id for e in entries if e.checked and not e.is_dir}
 
         for entry in entries:
             clean = entry.filename.replace("\\", "/").rstrip("/")
@@ -59,8 +62,8 @@ class ArchiveTreeModel(QAbstractItemModel):
                 continue
             folder_parts = parts if entry.is_dir else parts[:-1]
             node = self._root
-            self._root.descendant_entry_ids.append(entry.entry_id)
             if not entry.is_dir:
+                self._root.descendant_entry_ids.append(entry.entry_id)
                 self._root.file_count += 1
                 self._root.total_size += entry.file_size
             for idx, part in enumerate(folder_parts):
@@ -76,46 +79,70 @@ class ArchiveTreeModel(QAbstractItemModel):
                     node.children_map[part] = child
                     node.children.append(child)
                     self._path_to_node[sub_path] = child
-                child.descendant_entry_ids.append(entry.entry_id)
                 if not entry.is_dir:
+                    child.descendant_entry_ids.append(entry.entry_id)
                     child.file_count += 1
                     child.total_size += entry.file_size
                 node = child
+            if not entry.is_dir:
+                node.direct_entry_ids.append(entry.entry_id)
 
-        # Sort children alphabetically at each node
+        # Sort children alphabetically and build bottom-up traversal list
+        ordered: list[FolderTreeNode] = []
         stack = [self._root]
         while stack:
             cur = stack.pop()
+            ordered.append(cur)
             if cur.children:
                 cur.children.sort(key=lambda n: n.name.lower())
                 for i, c in enumerate(cur.children):
                     c.row_in_parent = i
                 stack.extend(cur.children)
-
+        self._all_nodes = ordered
+        self._recompute_cached_states()
         self.endResetModel()
+
+    def _recompute_cached_states(self) -> None:
+        """O(total_files + total_folders) bottom-up check-state refresh."""
+        checked = self._checked_ids
+        # Reverse pre-order guarantees children are evaluated before parents
+        counts: dict[int, tuple[int, int]] = {}  # id(node) -> (checked_cnt, total_cnt)
+        for node in reversed(self._all_nodes):
+            c_cnt = sum(1 for eid in node.direct_entry_ids if eid in checked)
+            t_cnt = len(node.direct_entry_ids)
+            for child in node.children:
+                cc, ct = counts[id(child)]
+                c_cnt += cc
+                t_cnt += ct
+            counts[id(node)] = (c_cnt, t_cnt)
+            if t_cnt == 0 or c_cnt == 0:
+                node.cached_check_state = Qt.CheckState.Unchecked
+            elif c_cnt == t_cnt:
+                node.cached_check_state = Qt.CheckState.Checked
+            else:
+                node.cached_check_state = Qt.CheckState.PartiallyChecked
 
     def sync_checked_ids(self, checked_ids: set[str]) -> None:
         self._checked_ids = set(checked_ids)
-        self._emit_all_checkstates(QModelIndex())
-
-    def _emit_all_checkstates(self, parent_idx: QModelIndex) -> None:
-        rows = self.rowCount(parent_idx)
-        if rows > 0:
-            self.dataChanged.emit(
-                self.index(0, 0, parent_idx),
-                self.index(rows - 1, 0, parent_idx),
-                [Qt.ItemDataRole.CheckStateRole],
-            )
-            for r in range(rows):
-                child = self.index(r, 0, parent_idx)
-                if self.rowCount(child) > 0:
-                    self._emit_all_checkstates(child)
+        self._recompute_cached_states()
+        # Notify view cleanly with single top-level range update per visible parent
+        if self._root.children or self._root.descendant_entry_ids:
+            root_idx = self.index(0, 0)
+            self.dataChanged.emit(root_idx, root_idx, [Qt.ItemDataRole.CheckStateRole])
+            for node in self._all_nodes:
+                if node.children:
+                    p_idx = self.createIndex(node.row_in_parent, 0, node)
+                    self.dataChanged.emit(
+                        self.index(0, 0, p_idx),
+                        self.index(len(node.children) - 1, 0, p_idx),
+                        [Qt.ItemDataRole.CheckStateRole],
+                    )
 
     def index_for_path(self, folder_path: str) -> QModelIndex:
         norm = folder_path.replace("\\", "/").strip("/")
         node = self._path_to_node.get(norm)
         if node is None or node.parent is None:
-            return self.index(0, 0) if self._root.descendant_entry_ids else QModelIndex()
+            return self.index(0, 0) if (self._root.descendant_entry_ids or self._root.children) else QModelIndex()
         return self.createIndex(node.row_in_parent, 0, node)
 
     def _node_for_index(self, index: QModelIndex) -> FolderTreeNode:
@@ -169,17 +196,6 @@ class ArchiveTreeModel(QAbstractItemModel):
             return base | Qt.ItemFlag.ItemIsUserCheckable
         return base
 
-    def _check_state_for_node(self, node: FolderTreeNode) -> Qt.CheckState:
-        ids = node.descendant_entry_ids
-        if not ids:
-            return Qt.CheckState.Unchecked
-        checked_count = sum(1 for eid in ids if eid in self._checked_ids)
-        if checked_count == 0:
-            return Qt.CheckState.Unchecked
-        if checked_count == len(ids):
-            return Qt.CheckState.Checked
-        return Qt.CheckState.PartiallyChecked
-
     def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
         if not index.isValid():
             return None
@@ -190,7 +206,7 @@ class ArchiveTreeModel(QAbstractItemModel):
             return node.path
 
         if role == Qt.ItemDataRole.CheckStateRole and col == 0:
-            return self._check_state_for_node(node)
+            return node.cached_check_state
 
         if role == Qt.ItemDataRole.DecorationRole and col == 0:
             return self._get_folder_icon()
@@ -214,12 +230,12 @@ class ArchiveTreeModel(QAbstractItemModel):
         if not index.isValid() or index.column() != 0 or role != Qt.ItemDataRole.CheckStateRole:
             return False
         node = self._node_for_index(index)
-        current = self._check_state_for_node(node)
-        new_checked = current != Qt.CheckState.Checked
+        new_checked = node.cached_check_state != Qt.CheckState.Checked
         if new_checked:
             self._checked_ids.update(node.descendant_entry_ids)
         else:
             self._checked_ids.difference_update(node.descendant_entry_ids)
         self.folder_check_toggled.emit(list(node.descendant_entry_ids), new_checked)
-        self._emit_all_checkstates(QModelIndex())
+        self._recompute_cached_states()
+        self.sync_checked_ids(self._checked_ids)
         return True

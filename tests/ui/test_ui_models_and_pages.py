@@ -162,6 +162,9 @@ def test_end_to_end_explorer_to_downloads_and_history_ui(qapp, range_server, tmp
         time.sleep(0.02)
     assert win.explorer_page._current_archive is not None
     assert win.explorer_page._table_model.rowCount() == 2
+    # Folder rows are hidden in the file table by default; only the 1 file row is shown
+    assert win.explorer_page._proxy_model.rowCount() == 1
+    assert win.explorer_page.ext_combo.count() == 2  # "All Types" + "TXT" (no "Folder")
 
     # Select all and start extraction
     win.explorer_page._select_all()
@@ -174,17 +177,72 @@ def test_end_to_end_explorer_to_downloads_and_history_ui(qapp, range_server, tmp
     win._flush_events()
     qapp.processEvents()
 
-    assert (out_dir / "docs" / "note.txt").read_text(encoding="utf-8") == "UI E2E Extraction Works!"
-    assert win.downloads_page._model.record_at(1).status in ("completed", "skipped")
+    # Extracted under <out_dir>/<zip_head_folder>/docs/note.txt
+    assert (out_dir / "e2e" / "docs" / "note.txt").read_text(encoding="utf-8") == "UI E2E Extraction Works!"
+    assert win.downloads_page._model.record_at(0).status in ("completed", "skipped")
 
     # Verify History page shows session
     win.navigate_to(MainWindow.PAGE_HISTORY)
-    assert win.history_page.table.rowCount() >= 1
+    assert win.history_page.tree.topLevelItemCount() >= 1
 
     # Clear completed rows in Downloads UI leaves extracted file & history intact
     win.navigate_to(MainWindow.PAGE_DOWNLOADS)
     win.downloads_page._clear_completed_clicked()
-    assert (out_dir / "docs" / "note.txt").exists()
+    assert (out_dir / "e2e" / "docs" / "note.txt").exists()
     assert len(hist_svc.list_sessions()) >= 1
 
     win.close()
+
+
+def test_settings_presets_units_no_raw_html_and_help_dialog(qapp, tmp_path):
+    from models.settings import SETTING_SPECS
+    from ui.dialogs.help_dialog import HelpDialog
+    from ui.widgets.preset_value_input import PresetValueInput
+
+    # Multi-unit conversion check (chunk_size_kb supports KB and MB)
+    inp = PresetValueInput(SETTING_SPECS["chunk_size_kb"])
+    inp.set_value(2048)
+    assert inp.value() == 2048
+    inp._set_custom_mode(True)
+    # 2048 KB auto-selected MB unit (index 1, value 2)
+    assert inp.unit_combo.currentText() == "MB"
+    assert inp.spin.value() == 2
+    inp.spin.setValue(4)
+    assert inp.value() == 4096
+
+    # Verify SettingsPage renders labels without raw <small> HTML
+    paths = resolve_data_paths(str(tmp_path / "data"))
+    bus = EventCoalescingBus()
+    settings_svc = SettingsService(paths, SettingsStore(paths.settings_file))
+    from ui.pages.settings_page import SettingsPage
+    page = SettingsPage(settings_svc)
+    from PySide6.QtWidgets import QLabel
+    for lbl in page.findChildren(QLabel):
+        assert "<small" not in lbl.text()
+
+    # Verify HelpDialog opens cleanly
+    dlg = HelpDialog()
+    assert dlg.windowTitle().startswith("ZipOpener")
+    dlg.close()
+
+
+def test_3000_file_selection_is_fast_and_does_not_freeze(qapp):
+    import time
+    entries = []
+    for i in range(3000):
+        folder = f"pack_{i // 100}/sub_{i % 10}"
+        raw = ZipEntry(f"{folder}/item_{i:04d}.json", 512, 200, i & 0xFFFFFFFF, False, header_offset=i * 300, raw_span=250, entry_index=i)
+        entries.append(ArchiveEntryModel.from_zip_entry(raw, i))
+
+    table = ArchiveTableModel()
+    tree = ArchiveTreeModel()
+    table.set_entries(entries)
+    tree.set_entries("big.zip", entries)
+
+    t0 = time.perf_counter()
+    all_ids = {e.entry_id for e in entries}
+    table.set_checked_ids(all_ids)
+    tree.sync_checked_ids(table.checked_ids())
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert len(table.checked_ids()) == 3000
+    assert elapsed_ms < 500.0, f"3000-file selection took {elapsed_ms:.1f}ms"

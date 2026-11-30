@@ -30,6 +30,24 @@ class HistoryService:
     def list_sessions(self) -> list[DownloadSessionRecord]:
         return self.history_store.list_sessions()
 
+    def grouped_sessions(self) -> list[tuple[str, list[DownloadSessionRecord]]]:
+        """Group sessions by archive fingerprint / base URL (newest group & newest session first)."""
+        groups: dict[str, list[DownloadSessionRecord]] = {}
+        for rec in self.history_store.list_sessions():
+            key = rec.effective_group_key()
+            groups.setdefault(key, []).append(rec)
+        return list(groups.items())
+
+    def find_matching_sessions(self, current: ArchiveIdentity, archive_name: str = "") -> list[DownloadSessionRecord]:
+        """Find prior sessions matching the same archive identity or same display name + incomplete work."""
+        matches: list[DownloadSessionRecord] = []
+        for rec in self.history_store.list_sessions():
+            if self.archive_identity_matches(rec, current):
+                matches.append(rec)
+            elif archive_name and rec.archive_name == archive_name and rec.url_redacted.split("?", 1)[0] == current.url_redacted.split("?", 1)[0]:
+                matches.append(rec)
+        return matches
+
     def get_session_history(self, session_id: str) -> Optional[DownloadSessionRecord]:
         return self.history_store.get_session(session_id)
 
