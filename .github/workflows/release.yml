@@ -1,0 +1,88 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-portable:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: "pip"
+          cache-dependency-path: "pyproject.toml"
+
+      - name: Install build and runtime dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install "PySide6>=6.8" "requests>=2.31" "zstandard>=0.23" "remotezip>=0.12" pytest "nuitka==4.4"
+
+      - name: Run tests and build portable package
+        shell: cmd
+        run: build.bat
+
+      - name: Verify build output and generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          $zipPath = "dist/ZipOpener-Windows-x64-Portable.zip"
+          if (-not (Test-Path $zipPath)) {
+            throw "Expected archive not found: $zipPath"
+          }
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  ZipOpener-Windows-x64-Portable.zip" | Out-File -FilePath "$zipPath.sha256" -Encoding ascii
+          Write-Host "SHA256: $hash"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZipOpener-Windows-x64-Portable
+          path: |
+            dist/ZipOpener-Windows-x64-Portable.zip
+            dist/ZipOpener-Windows-x64-Portable.zip.sha256
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $zipPath = "dist/ZipOpener-Windows-x64-Portable.zip"
+          $shaPath = "dist/ZipOpener-Windows-x64-Portable.zip.sha256"
+          $shaLine = (Get-Content $shaPath -Raw).Trim()
+          $notes = @(
+            "Portable Windows x64 build for ZipOpener ($tag)."
+            ""
+            "### How to Run"
+            "1. Download ``ZipOpener-Windows-x64-Portable.zip``."
+            "2. Extract the archive to a writable folder."
+            "3. Run ``ZipOpener.exe`` (no Python or Qt installation required)."
+            ""
+            "### Checksum (SHA-256)"
+            "``````"
+            $shaLine
+            "``````"
+          ) -join "`n"
+
+          $ErrorActionPreference = "SilentlyContinue"
+          gh release view $tag | Out-Null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = "Stop"
+
+          if ($exists) {
+            gh release upload $tag $zipPath $shaPath --clobber
+          } else {
+            gh release create $tag $zipPath $shaPath --title "ZipOpener $tag" --notes $notes --generate-notes
+          }

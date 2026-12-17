@@ -16,7 +16,7 @@ exec_directory = dist
 project_file = 
 
 # application icon
-icon = C:\Rahul\Dev\Antigravity\OnlineZipExtractor\.venv\Lib\site-packages\PySide6\scripts\deploy_lib\pyside_icon.ico
+icon = 
 
 [python]
 
