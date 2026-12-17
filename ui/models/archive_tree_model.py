@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QApplication, QStyle
 
 from backend.zip_reader import human_size
 from models.entry import ArchiveEntryModel
+from ui.themes.icons import get_themed_icon
 
 
 @dataclass
@@ -39,12 +40,33 @@ class ArchiveTreeModel(QAbstractItemModel):
         self._path_to_node: dict[str, FolderTreeNode] = {"": self._root}
         self._all_nodes: list[FolderTreeNode] = [self._root]
         self._folder_icon = None
+        self._icon_style = "theme_svg"
+        self._color_hex = "#94A3B8"
+
+    def set_icon_appearance(self, icon_style: str, color_hex: str) -> None:
+        if icon_style != self._icon_style or color_hex.lower() != self._color_hex.lower():
+            self._icon_style = icon_style
+            self._color_hex = color_hex
+            self._folder_icon = None
+            if self._root.children or self._root.descendant_entry_ids:
+                self.dataChanged.emit(self.index(0, 0), self.index(0, 0), [Qt.ItemDataRole.DecorationRole])
+                for node in self._all_nodes:
+                    if node.children:
+                        p_idx = self.createIndex(node.row_in_parent, 0, node)
+                        self.dataChanged.emit(
+                            self.index(0, 0, p_idx),
+                            self.index(len(node.children) - 1, 0, p_idx),
+                            [Qt.ItemDataRole.DecorationRole],
+                        )
 
     def _get_folder_icon(self):
         if self._folder_icon is None:
-            app = QApplication.instance()
-            if app is not None:
-                self._folder_icon = app.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon)
+            if self._icon_style == "theme_svg":
+                self._folder_icon = get_themed_icon("folder", self._color_hex, 16)
+            else:
+                app = QApplication.instance()
+                if app is not None:
+                    self._folder_icon = app.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon)
         return self._folder_icon
 
     def set_entries(self, archive_name: str, entries: list[ArchiveEntryModel]) -> None:

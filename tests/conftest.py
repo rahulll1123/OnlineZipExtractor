@@ -98,6 +98,8 @@ class LocalRangeServer:
 
     def __init__(self) -> None:
         self.routes: dict[str, dict] = {}
+        self._route_locks: dict[str, threading.Lock] = {}
+        self._route_active: dict[str, int] = {}
         server_ref = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -149,48 +151,70 @@ class LocalRangeServer:
                     return
 
                 data: bytes = cfg["data"]
-                range_hdr = self.headers.get("Range")
-                if range_hdr and cfg.get("range_supported", True):
-                    m = re.fullmatch(r"bytes=(\d*)-(\d*)", range_hdr.strip())
-                    if not m:
-                        self.send_response(416)
-                        self.send_header("Content-Length", "0")
+                max_conc = int(cfg.get("max_concurrent", 0) or 0)
+                entered = False
+                if max_conc > 0:
+                    lock = server_ref._route_locks.setdefault(path, threading.Lock())
+                    with lock:
+                        cur = server_ref._route_active.get(path, 0)
+                        if cur >= max_conc:
+                            self.send_response(429)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        server_ref._route_active[path] = cur + 1
+                        entered = True
+                try:
+                    range_hdr = self.headers.get("Range")
+                    if range_hdr and cfg.get("range_supported", True):
+                        import time as _time
+                        if max_conc > 0:
+                            _time.sleep(0.05)
+                        m = re.fullmatch(r"bytes=(\d*)-(\d*)", range_hdr.strip())
+                        if not m:
+                            self.send_response(416)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        s_raw, e_raw = m.group(1), m.group(2)
+                        total = len(data)
+                        if not s_raw and e_raw:
+                            suffix = int(e_raw)
+                            start = max(0, total - suffix)
+                            end = total - 1
+                        else:
+                            start = int(s_raw)
+                            end = int(e_raw) if e_raw else total - 1
+                            end = min(end, total - 1)
+                        if start > end or start >= total:
+                            self.send_response(416)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        chunk = data[start: end + 1]
+                        self.send_response(206)
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                        self.send_header("Content-Length", str(len(chunk)))
+                        if cfg.get("etag"):
+                            self.send_header("ETag", cfg["etag"])
+                        if cfg.get("last_modified"):
+                            self.send_header("Last-Modified", cfg["last_modified"])
+                        if cfg.get("content_disposition"):
+                            self.send_header("Content-Disposition", cfg["content_disposition"])
                         self.end_headers()
+                        self.wfile.write(chunk)
                         return
-                    s_raw, e_raw = m.group(1), m.group(2)
-                    total = len(data)
-                    if not s_raw and e_raw:
-                        suffix = int(e_raw)
-                        start = max(0, total - suffix)
-                        end = total - 1
-                    else:
-                        start = int(s_raw)
-                        end = int(e_raw) if e_raw else total - 1
-                        end = min(end, total - 1)
-                    if start > end or start >= total:
-                        self.send_response(416)
-                        self.send_header("Content-Length", "0")
-                        self.end_headers()
-                        return
-                    chunk = data[start: end + 1]
-                    self.send_response(206)
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
-                    self.send_header("Content-Length", str(len(chunk)))
-                    if cfg.get("etag"):
-                        self.send_header("ETag", cfg["etag"])
-                    if cfg.get("last_modified"):
-                        self.send_header("Last-Modified", cfg["last_modified"])
-                    if cfg.get("content_disposition"):
-                        self.send_header("Content-Disposition", cfg["content_disposition"])
-                    self.end_headers()
-                    self.wfile.write(chunk)
-                    return
 
-                # Range unsupported or not requested -> 200 OK
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                    # Range unsupported or not requested -> 200 OK
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                finally:
+                    if entered:
+                        lock = server_ref._route_locks[path]
+                        with lock:
+                            server_ref._route_active[path] = max(0, server_ref._route_active.get(path, 1) - 1)
 
         self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self._httpd.server_address[1]

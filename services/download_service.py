@@ -68,6 +68,7 @@ class DownloadService:
         self._records: dict[str, DownloadSessionRecord] = {}
         self._backends: dict[str, DownloadSession] = {}
         self._archives: dict[str, ArchiveModel] = {}
+        self._order_counters: dict[str, int] = {}
         self._conflict_handler: Optional[Callable[[str, str, str, str], tuple[str, bool]]] = None
 
     def set_conflict_handler(
@@ -346,6 +347,10 @@ class DownloadService:
             rec.updated_at = _now_iso()
             if ev.event == "session_started":
                 rec.state = "running"
+            elif ev.event == "session_plan_ready":
+                plan_data = ev.payload.get("execution_plan")
+                if isinstance(plan_data, dict):
+                    rec.execution_plan = plan_data
             elif ev.event == "session_paused":
                 rec.state = "paused"
                 for f in rec.files.values():
@@ -366,14 +371,23 @@ class DownloadService:
 
             frec = rec.files.get(ev.entry_id)
             if frec is not None:
+                def _next_seq() -> int:
+                    val = self._order_counters.get(session_id, 0) + 1
+                    self._order_counters[session_id] = val
+                    return val
+
                 if ev.event == "file_started":
                     frec.status = "downloading"
                     frec.started_at = frec.started_at or ev.timestamp
+                    if not frec.started_order:
+                        frec.started_order = _next_seq()
                 elif ev.event == "file_progress":
                     frec.status = "downloading"
                     frec.bytes_written = ev.bytes_written
                     if ev.percentage is not None:
                         frec.percentage = ev.percentage
+                    if not frec.started_order:
+                        frec.started_order = _next_seq()
                 elif ev.event == "file_retrying":
                     frec.status = "retrying"
                     frec.retry_count = ev.retry_count
@@ -387,11 +401,15 @@ class DownloadService:
                     frec.ended_at = ev.timestamp
                     frec.error_code = ""
                     frec.error_message = ""
+                    if not frec.completed_order:
+                        frec.completed_order = _next_seq()
                 elif ev.event == "file_skipped":
                     frec.status = "skipped"
                     frec.percentage = 100.0
                     frec.output_path = ev.output_path or frec.output_path
                     frec.ended_at = ev.timestamp
+                    if not frec.completed_order:
+                        frec.completed_order = _next_seq()
                 elif ev.event == "file_failed":
                     frec.status = "conflict" if ev.status == "conflict" else "failed"
                     frec.retry_count = ev.retry_count
@@ -400,13 +418,15 @@ class DownloadService:
                     frec.output_path = ev.output_path or frec.output_path
                     frec.ended_at = ev.timestamp
                     rec.error_summary = ev.error_message or rec.error_summary
+                    if not frec.completed_order:
+                        frec.completed_order = _next_seq()
                 elif ev.event == "destination_conflict":
                     frec.status = "conflict"
                     frec.output_path = ev.output_path or frec.output_path
 
             rec.recompute_counts()
             if not ev.is_replaceable_progress and ev.event in (
-                "session_started", "session_paused", "session_resumed", "session_cancelled", "session_completed"
+                "session_started", "session_plan_ready", "session_paused", "session_resumed", "session_cancelled", "session_completed"
             ):
                 self.history_store.upsert_session(rec)
 

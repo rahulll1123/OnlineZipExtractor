@@ -246,3 +246,272 @@ def test_3000_file_selection_is_fast_and_does_not_freeze(qapp):
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     assert len(table.checked_ids()) == 3000
     assert elapsed_ms < 500.0, f"3000-file selection took {elapsed_ms:.1f}ms"
+
+
+def test_loading_overlay_toast_zero_layout_shift_and_configurable_columns(qapp, tmp_path):
+    paths = resolve_data_paths(str(tmp_path / "data"))
+    bus = EventCoalescingBus()
+    settings_svc = SettingsService(paths, SettingsStore(paths.settings_file))
+    history_store = HistoryStore(paths.history_file)
+    archive_svc = ArchiveService(settings_svc, bus)
+    dl_svc = DownloadService(paths, settings_svc, history_store, bus)
+    hist_svc = HistoryService(history_store)
+    diag_svc = DiagnosticsService(paths, dl_svc, bus)
+    tm = ThemeManager("light")
+    tm.apply(qapp, "light")
+
+    win = MainWindow(
+        settings_service=settings_svc,
+        archive_service=archive_svc,
+        download_service=dl_svc,
+        history_service=hist_svc,
+        diagnostics_service=diag_svc,
+        event_bus=bus,
+        theme_manager=tm,
+    )
+    win.show()
+    qapp.processEvents()
+
+    # 1. Verify LoadingOverlay & ToastBanner do NOT shift Invert button position
+    pos_before = win.explorer_page.sel_invert_btn.pos()
+    win.explorer_page._loading_overlay.show_loading("Loading test…")
+    win._show_toast("Floating Z-axis alert!", "info")
+    qapp.processEvents()
+    pos_during = win.explorer_page.sel_invert_btn.pos()
+    assert pos_during == pos_before
+    assert win.explorer_page._loading_overlay.isVisible()
+    assert win.toast.isVisible()
+    win.explorer_page._loading_overlay.hide_loading()
+    win.toast.hide()
+
+    # 2. Verify Columns button removed (header context menu remains) and columns toggle/persist
+    assert not hasattr(win.explorer_page, "columns_btn")
+    for col_idx in (
+        ArchiveTableModel.COL_CSIZE,
+        ArchiveTableModel.COL_RATIO,
+        ArchiveTableModel.COL_TYPE,
+        ArchiveTableModel.COL_PATH,
+    ):
+        win.explorer_page._column_actions[col_idx].setChecked(False)
+    assert win.explorer_page.table_view.isColumnHidden(ArchiveTableModel.COL_CSIZE) is True
+    assert win.explorer_page.table_view.isColumnHidden(ArchiveTableModel.COL_SIZE) is False
+    assert win.explorer_page.table_view.isColumnHidden(ArchiveTableModel.COL_STATUS) is False
+    assert settings_svc.get_settings().explorer_visible_columns == ["Uncompressed", "Status"]
+
+    # 3. Verify wide search bar & URL input proportions
+    assert win.explorer_page.search_input.width() > win.explorer_page.ext_combo.width()
+    assert win.explorer_page.url_input.width() > win.explorer_page.recent_combo.width()
+
+    # 4. Verify icon_style revert option & folder tree visibility toggle in Settings
+    s = settings_svc.get_settings()
+    s.icon_style = "system_native"
+    s.show_folder_tree = False
+    settings_svc.update_settings(s)
+    qapp.processEvents()
+    assert win.explorer_page._table_model._icon_cache._icon_style == "system_native"
+    assert not win.explorer_page.tree_view.isVisibleTo(win.explorer_page)
+
+    s.icon_style = "theme_svg"
+    s.show_folder_tree = True
+    settings_svc.update_settings(s)
+    qapp.processEvents()
+    assert win.explorer_page._table_model._icon_cache._icon_style == "theme_svg"
+    assert win.explorer_page.tree_view.isVisibleTo(win.explorer_page)
+
+    # 5. Verify SettingsPage save_settings shows spinner overlay cleanly
+    win.navigate_to(MainWindow.PAGE_SETTINGS)
+    win.settings_page.save_settings()
+    assert win.settings_page._loading_overlay.isVisible()
+    qapp.processEvents()
+
+    win.close()
+
+
+def test_downloads_page_live_active_filter_append_order_sync_and_plan_dialog(qapp, tmp_path):
+    from PySide6.QtCore import Qt
+    from ui.dialogs.plan_info_dialog import PlanInfoDialog
+    from ui.models.download_table_model import DownloadFilterProxyModel, DownloadTableModel
+
+    paths = resolve_data_paths(str(tmp_path / "data"))
+    bus = EventCoalescingBus()
+    settings_svc = SettingsService(paths, SettingsStore(paths.settings_file))
+    history_store = HistoryStore(paths.history_file)
+    archive_svc = ArchiveService(settings_svc, bus)
+    dl_svc = DownloadService(paths, settings_svc, history_store, bus)
+    hist_svc = HistoryService(history_store)
+    diag_svc = DiagnosticsService(paths, dl_svc, bus)
+    tm = ThemeManager("light")
+    tm.apply(qapp, "light")
+
+    win = MainWindow(
+        settings_service=settings_svc,
+        archive_service=archive_svc,
+        download_service=dl_svc,
+        history_service=hist_svc,
+        diagnostics_service=diag_svc,
+        event_bus=bus,
+        theme_manager=tm,
+    )
+    win.show()
+
+    # Build a synthetic archive & session without starting worker thread so we can drive deterministic events
+    entries = [
+        ArchiveEntryModel.from_zip_entry(ZipEntry("f0.bin", 1000, 500, 1, False, header_offset=0, raw_span=530, entry_index=0), 0),
+        ArchiveEntryModel.from_zip_entry(ZipEntry("f1.bin", 2000, 900, 2, False, header_offset=530, raw_span=930, entry_index=1), 1),
+        ArchiveEntryModel.from_zip_entry(ZipEntry("f2.bin", 3000, 1200, 3, False, header_offset=1460, raw_span=1230, entry_index=2), 2),
+    ]
+    archive = ArchiveModel(
+        archive_id="arc-test",
+        source_url="http://127.0.0.1/test.zip",
+        source_url_redacted="http://127.0.0.1/test.zip",
+        final_url_redacted="http://127.0.0.1/test.zip",
+        host="127.0.0.1",
+        display_name="test.zip",
+        archive_size=3000,
+        total_entries=3,
+        file_count=3,
+        folder_count=0,
+        zip64=False,
+        parser_strategy="Direct",
+        range_supported=True,
+        etag="",
+        last_modified="",
+        content_length=3000,
+        http_status=206,
+        latency_ms=1.0,
+        cd_offset=2700,
+        cd_size=250,
+        eocd_offset=2950,
+        cd_fingerprint="fp-test",
+        validated_at="2026-12-03T03:20:00",
+        state="ready",
+        entries=entries,
+        head_folder_name="test",
+    )
+    rec = dl_svc.create_session(archive, [e.entry_id for e in entries], str(tmp_path / "out"))
+    win.downloads_page.set_active_session(rec.session_id)
+    win.navigate_to(MainWindow.PAGE_DOWNLOADS)
+
+    dp = win.downloads_page
+    proxy = dp._proxy
+
+    # 1. Default "All" preserves fixed insertion order [f0, f1, f2]
+    assert [proxy.index(r, 0).data() for r in range(proxy.rowCount())] == ["f0.bin", "f1.bin", "f2.bin"]
+
+    # 2. Select "Active (Downloading / Retrying)": initially empty, newly started rows append at bottom
+    dp.status_combo.setCurrentText(DownloadFilterProxyModel.ACTIVE_FILTER_LABEL)
+    assert proxy.rowCount() == 0
+
+    ev_start_2 = StructuredEvent(event="file_started", session_id=rec.session_id, entry_id=entries[2].entry_id, status="downloading", percentage=0.0)
+    ev_prog_2 = StructuredEvent(event="file_progress", session_id=rec.session_id, entry_id=entries[2].entry_id, status="downloading", bytes_written=1500, percentage=50.0)
+    dl_svc._apply_event_to_record(rec.session_id, ev_start_2)
+    dl_svc._apply_event_to_record(rec.session_id, ev_prog_2)
+    dp.handle_events([ev_start_2, ev_prog_2])
+    assert [proxy.index(r, 0).data() for r in range(proxy.rowCount())] == ["f2.bin"]
+    assert proxy.index(0, DownloadTableModel.COL_PROGRESS).data() == "50.0%"
+
+    # Now start f0 -> must APPEND AT BOTTOM after f2.bin!
+    ev_start_0 = StructuredEvent(event="file_started", session_id=rec.session_id, entry_id=entries[0].entry_id, status="downloading", percentage=0.0)
+    ev_prog_0 = StructuredEvent(event="file_progress", session_id=rec.session_id, entry_id=entries[0].entry_id, status="downloading", bytes_written=250, percentage=25.0)
+    dl_svc._apply_event_to_record(rec.session_id, ev_start_0)
+    dl_svc._apply_event_to_record(rec.session_id, ev_prog_0)
+    dp.handle_events([ev_start_0, ev_prog_0])
+    assert [proxy.index(r, 0).data() for r in range(proxy.rowCount())] == ["f2.bin", "f0.bin"]
+    assert proxy.index(1, DownloadTableModel.COL_PROGRESS).data() == "25.0%"
+
+    # Switch away & mutate progress in service, then navigate back -> sync_from_service catches live percentage
+    win.navigate_to(MainWindow.PAGE_HISTORY)
+    ev_prog_0_b = StructuredEvent(event="file_progress", session_id=rec.session_id, entry_id=entries[0].entry_id, status="downloading", bytes_written=750, percentage=75.0)
+    dl_svc._apply_event_to_record(rec.session_id, ev_prog_0_b)
+    win.navigate_to(MainWindow.PAGE_DOWNLOADS)
+    assert proxy.index(1, DownloadTableModel.COL_PROGRESS).data() == "75.0%"
+
+    # Complete f2 -> leaves Active filter cleanly; "All" still holds original [f0, f1, f2]
+    ev_done_2 = StructuredEvent(event="file_completed", session_id=rec.session_id, entry_id=entries[2].entry_id, status="completed", bytes_written=3000, percentage=100.0)
+    dl_svc._apply_event_to_record(rec.session_id, ev_done_2)
+    dp.handle_events([ev_done_2])
+    assert [proxy.index(r, 0).data() for r in range(proxy.rowCount())] == ["f0.bin"]
+    dp.status_combo.setCurrentText("All")
+    assert [proxy.index(r, 0).data() for r in range(proxy.rowCount())] == ["f0.bin", "f1.bin", "f2.bin"]
+
+    # 3. Verify PlanInfoDialog displays Thread -> Batch (with file children) and single-thread explanation
+    sample_plan = {
+        "configured_parallel": True,
+        "configured_max_workers": 6,
+        "network_allowed_workers": 6,
+        "network_probe": {"probed": 6, "allowed_workers": 6, "succeeded": 6, "latency_ms": 18.4, "reason": "Accepted 6/6."},
+        "effective_workers": 1,
+        "single_thread_reasons": ["Batching consolidated all 3 files into 1 HTTP Range request."],
+        "plan_notes": [],
+        "batching_enabled": True,
+        "max_batch_bytes": 32 * 1024 * 1024,
+        "effective_batch_bytes": 32 * 1024 * 1024,
+        "max_gap_bytes": 512 * 1024,
+        "large_file_threshold": 8 * 1024 * 1024,
+        "total_files": 3,
+        "dir_tasks": 0,
+        "http_requests": 1,
+        "batched_requests": 1,
+        "single_requests": 0,
+        "requests_saved": 2,
+        "threads": [{
+            "thread_index": 1,
+            "job_count": 1,
+            "file_count": 3,
+            "wire_bytes": 2690,
+            "uncompressed_bytes": 6000,
+            "jobs": [{
+                "job_id": "batch-1",
+                "kind": "batch",
+                "reason": "Coalesced 3 adjacent small files",
+                "range_start": 0,
+                "range_end": 2689,
+                "wire_span": 2690,
+                "uncompressed_bytes": 6000,
+                "files": [
+                    {"entry_id": e.entry_id, "path": e.filename, "file_size": e.file_size, "compress_size": e.compress_size, "header_offset": e.header_offset, "raw_span": e.raw_span}
+                    for e in entries
+                ],
+            }],
+        }],
+    }
+    dlg = PlanInfoDialog("test.zip", rec.session_id, sample_plan, tokens=tm.tokens, parent=win)
+    assert dlg.reason_card.isVisibleTo(dlg) is True
+    assert dlg.tree.topLevelItemCount() == 1
+    thread_node = dlg.tree.topLevelItem(0)
+    assert thread_node.text(0) == "Thread 1"
+    assert thread_node.childCount() == 1
+    batch_node = thread_node.child(0)
+    assert batch_node.text(1) == "Batch Request"
+    assert batch_node.childCount() == 3
+    assert [batch_node.child(i).text(0) for i in range(3)] == ["f0.bin", "f1.bin", "f2.bin"]
+    dlg.close()
+
+    # 4. Verify zero widget geometry overlap on DownloadsPage & ArchiveExplorerPage at minimum size (1024x680)
+    win.resize(1024, 680)
+    win.navigate_to(MainWindow.PAGE_DOWNLOADS)
+    qapp.processEvents()
+    qapp.processEvents()
+    dl_controls = [
+        dp.session_combo, dp.pause_btn, dp.resume_btn, dp.cancel_btn, dp.retry_btn,
+        dp.open_dest_btn, dp.plan_info_btn, dp.view_log_btn, dp.clear_completed_btn,
+    ]
+    for i in range(len(dl_controls)):
+        for j in range(i + 1, len(dl_controls)):
+            assert not dl_controls[i].geometry().intersects(dl_controls[j].geometry()), (
+                f"Overlap between {dl_controls[i].text() if hasattr(dl_controls[i], 'text') else dl_controls[i]} "
+                f"and {dl_controls[j].text() if hasattr(dl_controls[j], 'text') else dl_controls[j]}"
+            )
+
+    win.navigate_to(MainWindow.PAGE_EXPLORER)
+    qapp.processEvents()
+    qapp.processEvents()
+    ex = win.explorer_page
+    assert ex.main_splitter.handleWidth() <= 6
+    ex_row3 = [ex.effective_dest_lbl, ex.check_conflicts_btn, ex.start_extract_btn]
+    for i in range(len(ex_row3)):
+        for j in range(i + 1, len(ex_row3)):
+            if ex_row3[i].isVisible() and ex_row3[j].isVisible():
+                assert not ex_row3[i].geometry().intersects(ex_row3[j].geometry())
+
+    win.close()

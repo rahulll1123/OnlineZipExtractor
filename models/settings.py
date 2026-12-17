@@ -46,6 +46,16 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         choices=("system", "light", "dark"), scope="Global", applies_to_existing=True,
         description="Follow OS theme or force Light/Dark palette across all windows.",
     ),
+    "icon_style": SettingSpec(
+        "icon_style", "Explorer & UI icon style", "General", "enum", "", "theme_svg",
+        choices=("theme_svg", "system_native"), scope="Global", applies_to_existing=True,
+        description="Use unicolor theme-matched SVG icons or revert to default Windows/OS file & folder icons.",
+    ),
+    "show_folder_tree": SettingSpec(
+        "show_folder_tree", "Show folder tree in Archive Explorer", "General", "bool", "", True,
+        scope="Global", applies_to_existing=True,
+        description="Display the folder hierarchy tree panel alongside the file listing.",
+    ),
     "font_size_pt": SettingSpec(
         "font_size_pt", "Interface font size", "General", "int", "pt", 10,
         min_val=8, max_val=18,
@@ -237,6 +247,8 @@ SETTING_SPECS: dict[str, SettingSpec] = {
 @dataclass
 class AppSettings:
     theme: str = "system"
+    icon_style: str = "theme_svg"
+    show_folder_tree: bool = True
     font_size_pt: int = 10
     ui_scale_pct: int = 100
     restore_workspace: bool = True
@@ -275,6 +287,9 @@ class AppSettings:
     window_geometry_b64: str = ""
     sidebar_width: int = 210
     explorer_splitter_sizes: list[int] = field(default_factory=lambda: [270, 680, 260])
+    explorer_visible_columns: list[str] = field(
+        default_factory=lambda: ["Uncompressed", "Compressed", "Ratio", "Type", "Relative Path", "Status"]
+    )
     recent_urls: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:

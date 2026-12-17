@@ -16,6 +16,7 @@ from models.session import DownloadSessionRecord
 from services.history_service import HistoryService
 from ui.delegates.status_delegate import StatusDelegate
 from ui.themes import LIGHT_TOKENS, ThemeTokens
+from ui.themes.icons import get_themed_icon
 
 
 class HistoryPage(QWidget):
@@ -41,13 +42,14 @@ class HistoryPage(QWidget):
         bar.setObjectName("Card")
         bar_layout = QHBoxLayout(bar)
         bar_layout.setContentsMargins(10, 8, 10, 8)
+        bar_layout.setSpacing(6)
         self.refresh_btn = QPushButton("Refresh")
-        self.validate_btn = QPushButton("Validate Output Files")
-        self.attach_btn = QPushButton("Attach Updated Link & Resume")
+        self.validate_btn = QPushButton("Validate Files")
+        self.attach_btn = QPushButton("Attach Link && Resume")
         self.attach_btn.setObjectName("PrimaryButton")
-        self.recover_btn = QPushButton("Re-open in Explorer")
-        self.open_dest_btn = QPushButton("Open Destination")
-        self.delete_btn = QPushButton("Delete History Record")
+        self.recover_btn = QPushButton("Re-open")
+        self.open_dest_btn = QPushButton("Open Folder")
+        self.delete_btn = QPushButton("Delete Record")
 
         bar_layout.addWidget(self.refresh_btn)
         bar_layout.addWidget(self.validate_btn)
@@ -90,6 +92,13 @@ class HistoryPage(QWidget):
     def apply_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
         self._status_delegate.set_tokens(tokens)
+        c = tokens.text_primary
+        self.refresh_btn.setIcon(get_themed_icon("refresh", c, 15))
+        self.validate_btn.setIcon(get_themed_icon("shield-check", c, 15))
+        self.attach_btn.setIcon(get_themed_icon("link", tokens.accent_text, 15))
+        self.recover_btn.setIcon(get_themed_icon("archive", c, 15))
+        self.open_dest_btn.setIcon(get_themed_icon("folder-open", c, 15))
+        self.delete_btn.setIcon(get_themed_icon("trash", c, 15))
         self.tree.viewport().update()
 
     def refresh(self) -> None:

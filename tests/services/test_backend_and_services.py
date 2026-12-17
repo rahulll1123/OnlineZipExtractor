@@ -390,3 +390,54 @@ def test_batch_preplanning_ignores_directories_and_zip_bomb_limits(tmp_path):
     assert len(file_jobs[0]) == 2
     assert sess.last_plan_summary["requests_saved"] == 1
     sess.close()
+
+
+def test_network_concurrency_probe_and_single_thread_rationale(range_server, tmp_path):
+    # 1. Server limited to 1 concurrent connection -> probe detects network_allowed_workers == 1
+    files_small = [(f"p/f{i:02d}.txt", f"payload-{i}-".encode() * 40, zipfile.ZIP_STORED) for i in range(6)]
+    zip_small = build_zip_bytes(files_small)
+    url_limited = range_server.add_route("/limited1.zip", zip_small, max_concurrent=1)
+
+    insp = inspect_remote_zip(url_limited)
+    archive = ArchiveModel.from_inspection("arc-lim", url_limited, insp)
+
+    paths = resolve_data_paths(str(tmp_path / "data"))
+    bus = EventCoalescingBus()
+    settings_svc = SettingsService(paths, SettingsStore(paths.settings_file))
+    s = settings_svc.get_settings()
+    s.max_workers = 4
+    s.conflict_policy = "overwrite"
+    settings_svc.update_settings(s)
+
+    dl_svc = DownloadService(paths, settings_svc, HistoryStore(paths.history_file), bus)
+    rec = dl_svc.create_session(archive, [e.entry_id for e in archive.entries], str(tmp_path / "out_lim"))
+    dl_svc.start_session(rec.session_id)
+    _wait_session_done(dl_svc, rec.session_id)
+
+    final_rec = dl_svc.get_session(rec.session_id)
+    plan = final_rec.execution_plan
+    assert plan
+    assert plan["network_allowed_workers"] == 1
+    assert plan["effective_workers"] == 1
+    assert plan["single_thread_reasons"]
+    assert len(plan["threads"]) == 1
+    assert plan["threads"][0]["jobs"][0]["kind"] == "batch"
+    assert len(plan["threads"][0]["jobs"][0]["files"]) == 6
+
+    # 2. Server allowing multiple threads + multi-job batching assigns threads & explains plan cleanly
+    files_multi = [(f"m/chunk_{i:02d}.bin", bytes([65 + (i % 26)]) * (320 * 1024), zipfile.ZIP_STORED) for i in range(10)]
+    zip_multi = build_zip_bytes(files_multi)
+    url_ok = range_server.add_route("/multi.zip", zip_multi)
+    insp_m = inspect_remote_zip(url_ok)
+    archive_m = ArchiveModel.from_inspection("arc-multi", url_ok, insp_m)
+
+    rec_m = dl_svc.create_session(archive_m, [e.entry_id for e in archive_m.entries], str(tmp_path / "out_multi"))
+    dl_svc.start_session(rec_m.session_id)
+    _wait_session_done(dl_svc, rec_m.session_id)
+
+    plan_m = dl_svc.get_session(rec_m.session_id).execution_plan
+    assert plan_m["network_allowed_workers"] == 4
+    assert plan_m["effective_workers"] >= 2
+    assert len(plan_m["threads"]) == plan_m["effective_workers"]
+    assigned_files = sum(t["file_count"] for t in plan_m["threads"])
+    assert assigned_files == 10

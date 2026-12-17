@@ -11,6 +11,7 @@ TERMINAL_EVENT_TYPES = frozenset({
     "archive_open_failed",
     "session_created",
     "session_started",
+    "session_plan_ready",
     "session_paused",
     "session_resumed",
     "session_cancelled",

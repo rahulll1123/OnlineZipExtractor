@@ -22,6 +22,8 @@ class SessionFileRecord:
     started_at: str = ""
     ended_at: str = ""
     crc32: int = 0
+    started_order: int = 0
+    completed_order: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -58,6 +60,7 @@ class DownloadSessionRecord:
     # Optional non-secret source URL for re-opening public links; redacted links with secrets are stripped
     recoverable_url: str = ""
     group_key: str = ""
+    execution_plan: dict[str, Any] = field(default_factory=dict)
 
     def effective_group_key(self) -> str:
         if self.group_key:
@@ -117,4 +120,5 @@ class DownloadSessionRecord:
             interrupted_on_exit=bool(data.get("interrupted_on_exit", False)),
             recoverable_url=str(data.get("recoverable_url", "")),
             group_key=str(data.get("group_key", "")),
+            execution_plan=dict(data.get("execution_plan") or {}),
         )

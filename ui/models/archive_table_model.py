@@ -9,26 +9,39 @@ from PySide6.QtWidgets import QApplication, QStyle
 
 from backend.zip_reader import human_size
 from models.entry import ArchiveEntryModel
+from ui.themes.icons import get_themed_icon, icon_name_for_extension
 
 
 class ExtensionIconCache:
-    """Cached standard icons per file extension to avoid per-row icon allocation."""
+    """Cached icons per file extension supporting theme_svg and system_native modes."""
 
     def __init__(self) -> None:
-        self._cache: dict[str, QIcon] = {}
+        self._cache: dict[tuple[str, str, str], QIcon] = {}
+        self._icon_style: str = "theme_svg"
+        self._color_hex: str = "#94A3B8"
+
+    def configure(self, icon_style: str, color_hex: str) -> None:
+        if icon_style != self._icon_style or color_hex.lower() != self._color_hex.lower():
+            self._icon_style = icon_style
+            self._color_hex = color_hex
+            self._cache.clear()
 
     def get(self, ext: str, is_dir: bool) -> QIcon:
-        key = "__DIR__" if is_dir else ext.upper()
+        key = (self._icon_style, self._color_hex, "__DIR__" if is_dir else ext.upper())
         icon = self._cache.get(key)
         if icon is not None:
             return icon
-        app = QApplication.instance()
-        if app is not None:
-            style = app.style()
-            std = QStyle.StandardPixmap.SP_DirIcon if is_dir else QStyle.StandardPixmap.SP_FileIcon
-            icon = style.standardIcon(std)
+        if self._icon_style == "theme_svg":
+            svg_name = icon_name_for_extension(ext, is_dir)
+            icon = get_themed_icon(svg_name, self._color_hex, 16)
         else:
-            icon = QIcon()
+            app = QApplication.instance()
+            if app is not None:
+                style = app.style()
+                std = QStyle.StandardPixmap.SP_DirIcon if is_dir else QStyle.StandardPixmap.SP_FileIcon
+                icon = style.standardIcon(std)
+            else:
+                icon = QIcon()
         self._cache[key] = icon
         return icon
 
@@ -65,6 +78,15 @@ class ArchiveTableModel(QAbstractTableModel):
         self._id_to_row: dict[str, int] = {}
         self._checked_ids: set[str] = set()
         self._icon_cache = ExtensionIconCache()
+
+    def set_icon_appearance(self, icon_style: str, color_hex: str) -> None:
+        self._icon_cache.configure(icon_style, color_hex)
+        if self._entries:
+            self.dataChanged.emit(
+                self.index(0, self.COL_NAME),
+                self.index(len(self._entries) - 1, self.COL_NAME),
+                [Qt.ItemDataRole.DecorationRole],
+            )
 
     def set_entries(self, entries: list[ArchiveEntryModel]) -> None:
         self.beginResetModel()

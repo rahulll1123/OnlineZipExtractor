@@ -60,5 +60,9 @@ class ProgressDelegate(QStyledItemDelegate):
             painter.drawRoundedRect(fill_rect, 2, 2)
 
         painter.setPen(QColor(self._tokens.text_primary))
-        painter.drawText(bar_rect, Qt.AlignmentFlag.AlignCenter, text or f"{pct:.0f}%")
+        if 0.0 < pct < 100.0 and status_key in ("downloading", "retrying"):
+            label = f"{pct:.1f}%"
+        else:
+            label = text or f"{pct:.0f}%"
+        painter.drawText(bar_rect, Qt.AlignmentFlag.AlignCenter, label)
         painter.restore()

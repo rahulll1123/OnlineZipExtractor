@@ -674,6 +674,8 @@ class DownloadSession:
         self._http_session = self._http_client.session  # compatibility alias
         self._active_lock = threading.Lock()
         self._active = False
+        self.last_plan_summary: dict[str, Any] = {}
+        self.execution_plan: dict[str, Any] = {}
 
     def _emit_event(
         self,
@@ -928,15 +930,128 @@ class DownloadSession:
         )
         self._thread.start()
 
-    # Pre-planned batching & job scheduling
-    def _plan_jobs(self, keys: list[str]) -> list[list[str]]:
+    # Network concurrency probing & pre-planned batching / thread assignment
+    def probe_network_concurrency(self, desired_workers: Optional[int] = None) -> dict[str, Any]:
+        """Probe how many simultaneous HTTP Range connections the server/network permits."""
+        target = max(1, int(desired_workers or self.max_workers))
+        if not self.parallel or target <= 1:
+            return {
+                "probed": 1,
+                "allowed_workers": 1,
+                "succeeded": 1,
+                "status_codes": [],
+                "throttled": False,
+                "latency_ms": 0.0,
+                "reason": (
+                    "Parallel extraction is disabled in Settings."
+                    if not self.parallel
+                    else "Configured maximum worker threads is 1."
+                ),
+            }
+
+        probe_n = min(16, target)
+        probe_timeout = (min(self.config.connect_timeout, 5), min(self.config.read_timeout, 8))
+        barrier = threading.Barrier(probe_n, timeout=1.5)
+        t0 = time.perf_counter()
+
+        def _single_probe() -> tuple[int, str]:
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                pass
+            if self._control.cancelled:
+                return (0, "cancelled")
+            resp = None
+            try:
+                resp = self._http_client.session.get(
+                    self.url,
+                    headers={"Range": "bytes=0-0"},
+                    stream=True,
+                    timeout=probe_timeout,
+                )
+                status = int(resp.status_code)
+                if status == 206:
+                    # Read tiny 1-byte slice and hold briefly so concurrent sockets truly overlap
+                    for _c in resp.iter_content(chunk_size=1):
+                        break
+                    time.sleep(0.03)
+                    return (206, "ok")
+                if status in (429, 503):
+                    return (status, "rate_limited")
+                if status == 200:
+                    return (200, "no_range")
+                return (status, "http_error")
+            except Exception as exc:
+                return (0, type(exc).__name__)
+            finally:
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+
+        results: list[tuple[int, str]] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=probe_n, thread_name_prefix="NetProbe") as pool:
+            futs = [pool.submit(_single_probe) for _ in range(probe_n)]
+            for fut in concurrent.futures.as_completed(futs):
+                try:
+                    results.append(fut.result())
+                except Exception as exc:
+                    results.append((0, type(exc).__name__))
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        status_codes = [s for s, _ in results]
+        ok_count = sum(1 for s in status_codes if s == 206)
+        throttled = any(tag in ("rate_limited",) or s == 0 for s, tag in results)
+
+        if ok_count >= 1:
+            allowed = ok_count
+            if ok_count < probe_n:
+                bad = sorted({str(s or tag) for s, tag in results if s != 206})
+                reason = (
+                    f"Server allowed {ok_count} of {probe_n} concurrent Range requests "
+                    f"(remaining probes hit {', '.join(bad)})."
+                )
+            else:
+                reason = f"Network/server accepted all {ok_count}/{probe_n} concurrent HTTP Range connections."
+        else:
+            allowed = 1
+            if any(s == 200 for s in status_codes):
+                reason = "Concurrency probe received HTTP 200 instead of 206 Partial Content; capped to 1 thread."
+            elif throttled:
+                reason = "Concurrency probe was rate-limited or dropped by the server; capped to 1 thread."
+            else:
+                codes_txt = ", ".join(sorted({str(s) for s in status_codes if s})) or "network error"
+                reason = f"Concurrency probe received {codes_txt}; using 1 thread safely."
+
+        return {
+            "probed": probe_n,
+            "allowed_workers": max(1, allowed),
+            "succeeded": ok_count,
+            "status_codes": status_codes,
+            "throttled": throttled,
+            "latency_ms": elapsed_ms,
+            "reason": reason,
+        }
+
+    def _plan_jobs(
+        self,
+        keys: list[str],
+        *,
+        worker_budget: Optional[int] = None,
+        probe_info: Optional[dict[str, Any]] = None,
+    ) -> list[list[str]]:
         """
         Pre-plan all HTTP Range jobs BEFORE spawning worker threads so:
         1. Directory entries never interrupt contiguous file batches.
         2. Adjacent small files are coalesced across gaps <= max_gap_bytes.
-        3. Large contiguous clusters are balanced across max_workers without
+        3. Large contiguous clusters are balanced across effective workers without
            fragmenting small runs, and larger jobs are scheduled first.
         """
+        effective_budget = max(1, int(worker_budget)) if worker_budget is not None else self.max_workers
+        if not self.parallel:
+            effective_budget = 1
+
         with self._lock:
             pending_dirs: list[tuple[str, ZipEntry]] = []
             pending_files: list[tuple[str, ZipEntry]] = []
@@ -952,59 +1067,205 @@ class DownloadSession:
                     pending_files.append((key, entry))
 
         jobs: list[list[str]] = [[key] for key, _e in pending_dirs]
-        if not self.batching:
-            file_jobs = [[key] for key, _e in pending_files]
-            self.last_plan_summary = {
-                "total_files": len(pending_files),
-                "dir_tasks": len(pending_dirs),
-                "http_requests": len(file_jobs),
-                "batched_requests": 0,
-                "single_requests": len(file_jobs),
-                "requests_saved": 0,
-            }
-            return jobs + file_jobs
-
-        pending_files.sort(key=lambda item: item[1].header_offset)
+        planned_meta: list[tuple[int, list[str], dict[str, Any]]] = []
+        effective_batch_cap = self.max_batch_bytes
         small_items: list[tuple[str, ZipEntry]] = []
-        large_jobs: list[tuple[int, list[str]]] = []
+        total_small_span = 0
 
-        for key, entry in pending_files:
-            if entry.raw_span > self.config.large_file_threshold or entry.file_size > self.config.large_file_threshold:
-                large_jobs.append((entry.raw_span or entry.file_size, [key]))
-            else:
-                small_items.append((key, entry))
-
-        # Balance large contiguous small-file clusters across workers when parallel
-        total_small_span = sum(max(1, e.raw_span) for _k, e in small_items)
-        if self.parallel and self.max_workers > 1 and len(small_items) >= self.max_workers * 2 and total_small_span > 2 * 1024 * 1024:
-            target_per_worker = max(2 * 1024 * 1024, total_small_span // self.max_workers)
-            effective_batch_cap = min(self.max_batch_bytes, target_per_worker)
+        if not self.batching:
+            for key, entry in pending_files:
+                span = max(1, entry.raw_span or entry.compress_size or entry.file_size)
+                planned_meta.append((
+                    span,
+                    [key],
+                    {
+                        "kind": "single",
+                        "reason": "Batching is disabled in Settings",
+                        "items": [(key, entry)],
+                        "range_start": entry.header_offset,
+                        "range_end": max(entry.header_offset, entry.header_offset + entry.raw_span - 1),
+                        "wire_span": entry.raw_span or entry.compress_size,
+                    },
+                ))
         else:
-            effective_batch_cap = self.max_batch_bytes
+            pending_files.sort(key=lambda item: item[1].header_offset)
+            for key, entry in pending_files:
+                if entry.raw_span > self.config.large_file_threshold or entry.file_size > self.config.large_file_threshold:
+                    span = max(1, entry.raw_span or entry.file_size)
+                    planned_meta.append((
+                        span,
+                        [key],
+                        {
+                            "kind": "single",
+                            "reason": (
+                                f"Large file (> {human_size(self.config.large_file_threshold)} threshold) — "
+                                "streamed individually to avoid buffering"
+                            ),
+                            "items": [(key, entry)],
+                            "range_start": entry.header_offset,
+                            "range_end": max(entry.header_offset, entry.header_offset + entry.raw_span - 1),
+                            "wire_span": entry.raw_span or entry.compress_size,
+                        },
+                    ))
+                else:
+                    small_items.append((key, entry))
 
-        batched_jobs: list[tuple[int, list[str]]] = []
-        batch: list[tuple[str, ZipEntry]] = []
-        for key, entry in small_items:
-            if not batch:
-                batch = [(key, entry)]
-                continue
-            _prev_key, previous = batch[-1]
-            gap = entry.header_offset - (previous.header_offset + previous.raw_span)
-            span = entry.header_offset + entry.raw_span - batch[0][1].header_offset
-            if 0 <= gap <= self.config.max_gap_bytes and span <= effective_batch_cap:
-                batch.append((key, entry))
-            else:
-                b_span = (batch[-1][1].header_offset + batch[-1][1].raw_span) - batch[0][1].header_offset
-                batched_jobs.append((b_span, [k for k, _ in batch]))
-                batch = [(key, entry)]
-        if batch:
-            b_span = (batch[-1][1].header_offset + batch[-1][1].raw_span) - batch[0][1].header_offset
-            batched_jobs.append((b_span, [k for k, _ in batch]))
+            # Balance large contiguous small-file clusters across workers when parallel
+            total_small_span = sum(max(1, e.raw_span) for _k, e in small_items)
+            if self.parallel and effective_budget > 1 and len(small_items) >= effective_budget * 2 and total_small_span > 2 * 1024 * 1024:
+                target_per_worker = max(2 * 1024 * 1024, total_small_span // effective_budget)
+                effective_batch_cap = min(self.max_batch_bytes, target_per_worker)
+
+            def _emit_small_batch(cur_batch: list[tuple[str, ZipEntry]], split_reason: str) -> None:
+                b_start = cur_batch[0][1].header_offset
+                b_end_exc = max(e.header_offset + e.raw_span for _, e in cur_batch)
+                b_span = max(1, b_end_exc - b_start)
+                if len(cur_batch) > 1:
+                    kind = "batch"
+                    reason = (
+                        f"Coalesced {len(cur_batch)} adjacent small files "
+                        f"(gaps ≤ {human_size(self.config.max_gap_bytes)}, wire span {human_size(b_span)})"
+                    )
+                else:
+                    kind = "single"
+                    reason = split_reason
+                planned_meta.append((
+                    b_span,
+                    [k for k, _ in cur_batch],
+                    {
+                        "kind": kind,
+                        "reason": reason,
+                        "items": list(cur_batch),
+                        "range_start": b_start,
+                        "range_end": max(b_start, b_end_exc - 1),
+                        "wire_span": b_span,
+                    },
+                ))
+
+            batch: list[tuple[str, ZipEntry]] = []
+            for idx_item, (key, entry) in enumerate(small_items):
+                if not batch:
+                    batch = [(key, entry)]
+                    continue
+                _prev_key, previous = batch[-1]
+                gap = entry.header_offset - (previous.header_offset + previous.raw_span)
+                span = entry.header_offset + entry.raw_span - batch[0][1].header_offset
+                if 0 <= gap <= self.config.max_gap_bytes and span <= effective_batch_cap:
+                    batch.append((key, entry))
+                else:
+                    why_split = (
+                        f"Standalone small file (next gap {human_size(max(0, gap))} > {human_size(self.config.max_gap_bytes)} "
+                        f"or batch cap {human_size(effective_batch_cap)} reached)"
+                    )
+                    _emit_small_batch(batch, why_split)
+                    batch = [(key, entry)]
+            if batch:
+                why_last = (
+                    "Only 1 small file to fetch"
+                    if len(small_items) == 1
+                    else f"Trailing standalone file (separated by > {human_size(self.config.max_gap_bytes)} gap or batch cap)"
+                )
+                _emit_small_batch(batch, why_last)
 
         # Schedule largest span HTTP jobs first to minimize tail stragglers across threads
-        http_jobs_weighted = large_jobs + batched_jobs
-        http_jobs_weighted.sort(key=lambda item: item[0], reverse=True)
-        http_jobs = [keys_list for _span, keys_list in http_jobs_weighted]
+        planned_meta.sort(key=lambda item: item[0], reverse=True)
+        http_jobs = [keys_list for _span, keys_list, _meta in planned_meta]
+
+        actual_threads = max(1, min(effective_budget, len(planned_meta))) if planned_meta else 1
+        thread_loads = [0] * actual_threads
+        threads_plan: list[dict[str, Any]] = [
+            {
+                "thread_index": i + 1,
+                "job_count": 0,
+                "file_count": 0,
+                "wire_bytes": 0,
+                "uncompressed_bytes": 0,
+                "jobs": [],
+            }
+            for i in range(actual_threads)
+        ]
+
+        for job_idx, (span, _keys_list, meta) in enumerate(planned_meta, start=1):
+            t_idx = min(range(actual_threads), key=lambda i: thread_loads[i])
+            thread_loads[t_idx] += span
+            t_entry = threads_plan[t_idx]
+            files_list = [
+                {
+                    "entry_id": e.entry_id,
+                    "path": e.filename,
+                    "file_size": e.file_size,
+                    "compress_size": e.compress_size,
+                    "header_offset": e.header_offset,
+                    "raw_span": e.raw_span,
+                }
+                for _k, e in meta["items"]
+            ]
+            uncomp_sum = sum(e.file_size for _k, e in meta["items"])
+            job_record = {
+                "job_id": f"{meta['kind']}-{job_idx}",
+                "kind": meta["kind"],
+                "reason": meta["reason"],
+                "range_start": meta["range_start"],
+                "range_end": meta["range_end"],
+                "wire_span": meta["wire_span"],
+                "uncompressed_bytes": uncomp_sum,
+                "file_count": len(files_list),
+                "files": files_list,
+            }
+            t_entry["jobs"].append(job_record)
+            t_entry["job_count"] += 1
+            t_entry["file_count"] += len(files_list)
+            t_entry["wire_bytes"] += meta["wire_span"]
+            t_entry["uncompressed_bytes"] += uncomp_sum
+
+        single_thread_reasons: list[str] = []
+        plan_notes: list[str] = []
+        net_allowed = int((probe_info or {}).get("allowed_workers", effective_budget))
+        if actual_threads == 1:
+            if not self.parallel:
+                single_thread_reasons.append("Parallel extraction is turned OFF in Settings -> Performance.")
+            elif self.config.max_workers <= 1:
+                single_thread_reasons.append("Maximum worker threads is set to 1 in Settings -> Performance.")
+            elif probe_info and net_allowed <= 1:
+                single_thread_reasons.append(probe_info.get("reason") or "Server/network only permitted 1 concurrent thread.")
+            if not planned_meta:
+                single_thread_reasons.append(
+                    "No HTTP file requests remain (only folder creation tasks or all files were already verified on disk)."
+                )
+            elif len(planned_meta) == 1:
+                only_meta = planned_meta[0][2]
+                if len(only_meta["items"]) == 1:
+                    single_thread_reasons.append(
+                        "Only 1 file is queued for HTTP transfer, so 1 thread handles its stream directly."
+                    )
+                else:
+                    split_hint = ""
+                    if effective_budget > 1 and total_small_span <= 2 * 1024 * 1024:
+                        split_hint = (
+                            f" Total small-file span ({human_size(total_small_span)}) is ≤ 2.0 MB, "
+                            "so multi-thread batch splitting was intentionally skipped to avoid extra TLS/HTTP round-trips."
+                        )
+                    elif effective_budget > 1 and len(small_items) < effective_budget * 2:
+                        split_hint = (
+                            f" Fewer than {effective_budget * 2} small files were queued for {effective_budget} threads, "
+                            "so keeping them in one batch avoids unnecessary requests."
+                        )
+                    single_thread_reasons.append(
+                        f"Batching consolidated all {len(only_meta['items'])} selected files into 1 single HTTP Range request "
+                        f"({human_size(only_meta['wire_span'])} ≤ {human_size(effective_batch_cap)} cap); 1 thread executes a single HTTP request."
+                        + split_hint
+                    )
+        else:
+            if probe_info and net_allowed < self.config.max_workers:
+                plan_notes.append(
+                    f"Configured for {self.config.max_workers} threads, capped to {net_allowed} by network probe "
+                    f"({probe_info.get('reason', '')})."
+                )
+            if actual_threads < effective_budget:
+                plan_notes.append(
+                    f"Only {len(planned_meta)} HTTP job(s) remained after batching, so {actual_threads} of "
+                    f"{effective_budget} allowed threads are needed."
+                )
 
         batched_count = sum(1 for j in http_jobs if len(j) > 1)
         single_count = len(http_jobs) - batched_count
@@ -1016,22 +1277,87 @@ class DownloadSession:
             "single_requests": single_count,
             "requests_saved": max(0, len(pending_files) - len(http_jobs)),
             "effective_batch_bytes": effective_batch_cap,
+            "effective_workers": actual_threads,
+            "network_allowed_workers": net_allowed,
+        }
+        self.execution_plan = {
+            "configured_parallel": self.parallel,
+            "configured_max_workers": self.config.max_workers,
+            "network_allowed_workers": net_allowed,
+            "network_probe": dict(probe_info or {
+                "probed": 0,
+                "allowed_workers": effective_budget,
+                "succeeded": 0,
+                "status_codes": [],
+                "throttled": False,
+                "latency_ms": 0.0,
+                "reason": "Concurrency probe skipped (planning called directly).",
+            }),
+            "effective_workers": actual_threads,
+            "single_thread_reasons": single_thread_reasons,
+            "plan_notes": plan_notes,
+            "batching_enabled": self.batching,
+            "max_batch_bytes": self.max_batch_bytes,
+            "effective_batch_bytes": effective_batch_cap,
+            "max_gap_bytes": self.config.max_gap_bytes,
+            "large_file_threshold": self.config.large_file_threshold,
+            "total_files": len(pending_files),
+            "dir_tasks": len(pending_dirs),
+            "http_requests": len(http_jobs),
+            "batched_requests": batched_count,
+            "single_requests": single_count,
+            "requests_saved": max(0, len(pending_files) - len(http_jobs)),
+            "threads": threads_plan,
         }
         return jobs + http_jobs
 
     def _worker(self, keys: list[str]) -> None:
         had_errors = False
         try:
+            has_network_files = False
+            with self._lock:
+                for key in keys:
+                    e = self._resolve_entry(key)
+                    if e is not None and not e.is_dir and self._state.get("files", {}).get(key, {}).get("status") != "done":
+                        has_network_files = True
+                        break
+
+            if self.parallel and self.max_workers > 1 and has_network_files:
+                self.on_status("Checking network thread concurrency…")
+                probe_info = self.probe_network_concurrency(self.max_workers)
+            else:
+                probe_info = {
+                    "probed": 1,
+                    "allowed_workers": 1 if not self.parallel else self.max_workers,
+                    "succeeded": 1 if has_network_files else 0,
+                    "status_codes": [],
+                    "throttled": False,
+                    "latency_ms": 0.0,
+                    "reason": (
+                        "Parallel extraction is disabled in Settings."
+                        if not self.parallel
+                        else ("Configured maximum worker threads is 1." if self.max_workers <= 1 else "No remote file transfers needed.")
+                    ),
+                }
+
+            effective_budget = min(self.max_workers, probe_info["allowed_workers"]) if self.parallel else 1
+
             self.on_status("Pre-planning extraction & batching tasks…")
-            jobs = self._plan_jobs(keys)
-            plan = getattr(self, "last_plan_summary", {})
-            mode = f"{self.max_workers} threads" if self.parallel else "single-thread"
+            jobs = self._plan_jobs(keys, worker_budget=effective_budget, probe_info=probe_info)
+            if not self._control.wait():
+                return
+
+            plan = self.execution_plan
+            actual_workers = max(1, int(plan.get("effective_workers", 1)))
+            mode = f"{actual_workers} thread(s) (network allows {plan.get('network_allowed_workers', actual_workers)})" if actual_workers > 1 else "1 thread"
             batch_mode = (
                 f"pre-planned: {plan.get('http_requests', len(jobs))} HTTP reqs "
                 f"({plan.get('requests_saved', 0)} saved by batching)"
                 if self.batching else "individual"
             )
             self.on_status(f"Extracting {len(keys)} item(s) across {len(jobs)} task(s) ({mode}, {batch_mode})…")
+            self._emit_event("session_plan_ready", status="running", extra={"execution_plan": plan})
+
             for key in self.previously_completed_files:
                 entry = self._resolve_entry(key)
                 self.on_progress(key, 100.0, "Done ✓ (Verified)")
@@ -1045,12 +1371,12 @@ class DownloadSession:
                         expected_bytes=entry.file_size,
                         percentage=100.0,
                     )
-            executor = concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers)
+            executor = concurrent.futures.ThreadPoolExecutor(max_workers=actual_workers)
             self._executor = executor
             try:
                 pending_jobs = iter(jobs)
                 active = set()
-                for _ in range(min(len(jobs), self.max_workers * 2)):
+                for _ in range(min(len(jobs), actual_workers * 2)):
                     try:
                         active.add(executor.submit(self._execute_job, next(pending_jobs)))
                     except StopIteration:
@@ -1255,8 +1581,10 @@ class DownloadSession:
         method = None
         zstd_spool = None
         last_report = time.monotonic()
+        stream_step = min(self.chunk_size_bytes, 64 * 1024)
+        compressed_size = entry.compress_size
         try:
-            for network_chunk in response.iter_content(chunk_size=self.chunk_size_bytes):
+            for network_chunk in response.iter_content(chunk_size=stream_step):
                 if not network_chunk:
                     continue
                 if not self._control.wait():
@@ -1304,16 +1632,23 @@ class DownloadSession:
                         else:
                             self._decompress_chunk(decompressor, method, payload, writer)
                 now = time.monotonic()
-                if now - last_report >= 0.05:
+                if now - last_report >= 0.08:
                     last_report = now
-                    pct = min(99.0, writer.bytes_written / max(entry.file_size, 1) * 100) if entry.file_size else 0.0
-                    self.on_progress(key, pct, f"{human_size(writer.bytes_written)} / {human_size(entry.file_size)}")
+                    if method == 93 and writer.bytes_written == 0 and (compressed_size or entry.raw_span):
+                        denom = max(compressed_size or entry.raw_span, 1)
+                        frac = min(1.0, compressed_seen / denom)
+                        pct = min(90.0, frac * 90.0)
+                        reported_written = int(entry.file_size * frac * 0.9) if entry.file_size else compressed_seen
+                    else:
+                        pct = min(99.0, writer.bytes_written / max(entry.file_size, 1) * 100) if entry.file_size else 0.0
+                        reported_written = writer.bytes_written
+                    self.on_progress(key, pct, f"{human_size(reported_written)} / {human_size(entry.file_size)}")
                     self._emit_event(
                         "file_progress",
                         entry=entry,
                         key=key,
                         status="downloading",
-                        bytes_written=writer.bytes_written,
+                        bytes_written=reported_written,
                         expected_bytes=entry.file_size,
                         compressed_bytes=compressed_seen,
                         percentage=pct,
@@ -1548,7 +1883,10 @@ class DownloadSession:
                     timeout=(self.config.connect_timeout, self.config.read_timeout),
                 )
                 data = bytearray()
-                for chunk in response.iter_content(chunk_size=self.chunk_size_bytes):
+                stream_step = min(self.chunk_size_bytes, 64 * 1024)
+                last_report = time.monotonic()
+                last_pct: dict[str, int] = {}
+                for chunk in response.iter_content(chunk_size=stream_step):
                     if not chunk:
                         continue
                     if not self._control.wait():
@@ -1559,6 +1897,33 @@ class DownloadSession:
                     self._speed_tracker.record_bytes(len(chunk))
                     if len(data) > span:
                         raise IOError("Server returned more bytes than requested for batch range")
+                    now = time.monotonic()
+                    if now - last_report >= 0.08:
+                        last_report = now
+                        loaded = len(data)
+                        for b_key, b_entry in key_entries:
+                            rel_start = max(0, b_entry.header_offset - start)
+                            rel_span = max(1, b_entry.raw_span or b_entry.compress_size or 1)
+                            if loaded <= rel_start:
+                                continue
+                            rec_bytes = min(rel_span, loaded - rel_start)
+                            frac = min(1.0, rec_bytes / rel_span)
+                            pct = min(95.0, frac * 95.0)
+                            pct_bucket = int(pct)
+                            if pct_bucket > last_pct.get(b_key, -1):
+                                last_pct[b_key] = pct_bucket
+                                approx_out = int(b_entry.file_size * frac * 0.95) if b_entry.file_size else 0
+                                self.on_progress(b_key, pct, f"{human_size(approx_out)} / {human_size(b_entry.file_size)} (batched)")
+                                self._emit_event(
+                                    "file_progress",
+                                    entry=b_entry,
+                                    key=b_key,
+                                    status="downloading",
+                                    bytes_written=approx_out,
+                                    expected_bytes=b_entry.file_size,
+                                    compressed_bytes=rec_bytes,
+                                    percentage=pct,
+                                )
                 if len(data) != span:
                     raise IOError(f"Truncated batch response: expected {span}, received {len(data)}")
                 had_error = False

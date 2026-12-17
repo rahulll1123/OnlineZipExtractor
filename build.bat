@@ -18,16 +18,13 @@ echo ============================================================
 echo  ZipOpener Build Script (%BUILD_MODE%)
 echo ============================================================
 
-echo [1/5] Syncing refactored backend modules into backend\...
-if not exist "backend" mkdir "backend"
-copy /Y "downloader_refactored.py" "backend\downloader.py" >nul
-if errorlevel 1 (
-    echo ERROR: Failed to copy downloader_refactored.py to backend\downloader.py
+echo [1/5] Verifying backend modules in backend\...
+if not exist "backend\downloader.py" (
+    echo ERROR: backend\downloader.py not found.
     exit /b 1
 )
-copy /Y "zip_utils_refactored.py" "backend\zip_reader.py" >nul
-if errorlevel 1 (
-    echo ERROR: Failed to copy zip_utils_refactored.py to backend\zip_reader.py
+if not exist "backend\zip_reader.py" (
+    echo ERROR: backend\zip_reader.py not found.
     exit /b 1
 )
 

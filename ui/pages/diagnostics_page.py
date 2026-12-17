@@ -11,6 +11,8 @@ from PySide6.QtWidgets import (
 from backend.logger import LogRecordEntry, get_log_buffer
 from backend.zip_reader import human_size
 from services.diagnostics_service import DiagnosticsService
+from ui.themes import ThemeTokens
+from ui.themes.icons import get_themed_icon
 
 
 class _LogBridge(QObject):
@@ -46,6 +48,7 @@ class DiagnosticsPage(QWidget):
         root.addLayout(top_bar)
 
         splitter = QSplitter(Qt.Orientation.Vertical)
+        splitter.setHandleWidth(5)
 
         # Top cards container
         cards_widget = QWidget()
@@ -132,6 +135,13 @@ class DiagnosticsPage(QWidget):
         self.log_search.textChanged.connect(self._reload_logs)
         self.copy_logs_btn.clicked.connect(self._copy_logs)
         self.clear_logs_btn.clicked.connect(self._clear_logs)
+
+    def apply_theme(self, tokens: ThemeTokens) -> None:
+        c = tokens.text_primary
+        self.refresh_btn.setIcon(get_themed_icon("refresh", c, 15))
+        self.export_btn.setIcon(get_themed_icon("save", tokens.accent_text, 15))
+        self.copy_logs_btn.setIcon(get_themed_icon("copy", c, 15))
+        self.clear_logs_btn.setIcon(get_themed_icon("trash", c, 15))
 
     def set_session_filter(self, session_id: str) -> None:
         self._selected_session_id = session_id

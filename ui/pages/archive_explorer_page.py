@@ -6,10 +6,11 @@ import os
 from typing import Optional
 
 from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame,
-    QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
-    QMenu, QMessageBox, QProgressBar, QPushButton, QSplitter, QTableView,
+    QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
+    QMenu, QMessageBox, QPushButton, QSplitter, QTableView,
     QTextEdit, QToolButton, QTreeView, QVBoxLayout, QWidget,
 )
 
@@ -28,6 +29,8 @@ from ui.dialogs.size_range_dialog import SizeRangeDialog
 from ui.models.archive_table_model import ArchiveFilterProxyModel, ArchiveTableModel
 from ui.models.archive_tree_model import ArchiveTreeModel
 from ui.themes import LIGHT_TOKENS, ThemeTokens
+from ui.themes.icons import get_themed_icon
+from ui.widgets.loading_overlay import LoadingOverlay
 
 _OPEN_STAGES = [
     ("validating_url", "1. Validating URL"),
@@ -102,16 +105,20 @@ class ArchiveExplorerPage(QWidget):
         url_row = QHBoxLayout()
         self.url_input = QLineEdit()
         self.url_input.setPlaceholderText("Enter remote ZIP URL (https://example.com/archive.zip)…")
+        self.url_input.setMinimumWidth(260)
         self.paste_btn = QPushButton("Paste")
         self.clear_btn = QPushButton("Clear")
         self.recent_combo = QComboBox()
-        self.recent_combo.setMinimumWidth(200)
+        self.recent_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.recent_combo.setMinimumContentsLength(16)
+        self.recent_combo.setMinimumWidth(160)
+        self.recent_combo.setMaximumWidth(230)
         self.recent_combo.setMaxVisibleItems(10)
         self.open_btn = QPushButton("Open Archive")
         self.open_btn.setObjectName("PrimaryButton")
 
         url_row.addWidget(QLabel("Archive URL:"))
-        url_row.addWidget(self.url_input, 1)
+        url_row.addWidget(self.url_input, 2)
         url_row.addWidget(self.paste_btn)
         url_row.addWidget(self.clear_btn)
         url_row.addWidget(self.recent_combo)
@@ -122,20 +129,6 @@ class ArchiveExplorerPage(QWidget):
         self.url_feedback.setObjectName("MutedLabel")
         self.url_feedback.setVisible(False)
         url_layout.addWidget(self.url_feedback)
-
-        # Busy / Open progress strip (also used during 3,000+ selection feedback)
-        self.open_progress_panel = QWidget()
-        prog_layout = QVBoxLayout(self.open_progress_panel)
-        prog_layout.setContentsMargins(0, 2, 0, 0)
-        prog_layout.setSpacing(4)
-        self.open_stage_label = QLabel("Idle")
-        self.open_progress_bar = QProgressBar()
-        self.open_progress_bar.setRange(0, 0)
-        self.open_progress_bar.setMaximumHeight(14)
-        prog_layout.addWidget(self.open_stage_label)
-        prog_layout.addWidget(self.open_progress_bar)
-        self.open_progress_panel.setVisible(False)
-        url_layout.addWidget(self.open_progress_panel)
 
         # Resume / Attach Banner when matching prior history exists
         self.attach_banner = QFrame()
@@ -181,14 +174,16 @@ class ArchiveExplorerPage(QWidget):
 
         root.addWidget(url_card)
 
-        # 2. Archive Summary Strip
+        # 2. Archive Summary Strip (2 balanced rows, zero clipping)
         summary_card = QFrame()
         summary_card.setObjectName("Card")
-        sum_layout = QHBoxLayout(summary_card)
-        sum_layout.setContentsMargins(10, 6, 10, 6)
+        sum_grid = QGridLayout(summary_card)
+        sum_grid.setContentsMargins(10, 6, 10, 6)
+        sum_grid.setHorizontalSpacing(16)
+        sum_grid.setVerticalSpacing(3)
         self.sum_name = QLabel("<b>No archive loaded</b>")
         self.sum_host = QLabel("Host: —")
-        self.sum_size = QLabel("Archive size: Unknown")
+        self.sum_size = QLabel("Size: Unknown")
         self.sum_counts = QLabel("Files: —")
         self.sum_zip64 = QLabel("ZIP64: Unknown")
         self.sum_parser = QLabel("Parser: —")
@@ -199,28 +194,53 @@ class ArchiveExplorerPage(QWidget):
             self.sum_zip64, self.sum_parser, self.sum_range, self.sum_validated,
         ):
             lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            sum_layout.addWidget(lbl)
-        sum_layout.addStretch()
+        sum_grid.addWidget(self.sum_name, 0, 0)
+        sum_grid.addWidget(self.sum_host, 0, 1)
+        sum_grid.addWidget(self.sum_size, 0, 2)
+        sum_grid.addWidget(self.sum_counts, 0, 3)
+        sum_grid.addWidget(self.sum_zip64, 1, 0)
+        sum_grid.addWidget(self.sum_parser, 1, 1)
+        sum_grid.addWidget(self.sum_range, 1, 2)
+        sum_grid.addWidget(self.sum_validated, 1, 3)
+        sum_grid.setColumnStretch(0, 2)
+        sum_grid.setColumnStretch(1, 2)
+        sum_grid.setColumnStretch(2, 1)
+        sum_grid.setColumnStretch(3, 1)
         root.addWidget(summary_card)
 
-        # 3. Filter & Selection Toolbar
-        tools_row = QHBoxLayout()
+        # 3. Two-row Browser Toolbar (wide search bar + clean selection actions; columns via header right-click)
+        filter_row = QHBoxLayout()
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Search filename or path…")
+        self.search_input.setPlaceholderText("Search filename or relative path…")
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.setMinimumWidth(260)
         self.ext_combo = QComboBox()
         self.ext_combo.setMaxVisibleItems(10)
+        self.ext_combo.setMinimumWidth(110)
         self.ext_combo.addItem("All Types")
         self.selected_only_cb = QCheckBox("Show Selected Only")
         self.clear_folder_filter_btn = QPushButton("All Folders")
         self.clear_folder_filter_btn.setToolTip("Show files across the entire archive")
+        self.details_toggle_btn = QPushButton("Details")
+        self.details_toggle_btn.setCheckable(True)
+        self.details_toggle_btn.setChecked(True)
 
+        filter_row.addWidget(self.search_input, 3)
+        filter_row.addWidget(self.ext_combo)
+        filter_row.addWidget(self.selected_only_cb)
+        filter_row.addWidget(self.clear_folder_filter_btn)
+        filter_row.addWidget(self.details_toggle_btn)
+        root.addLayout(filter_row)
+
+        actions_row = QHBoxLayout()
         self.sel_visible_btn = QPushButton("Select Visible")
         self.sel_all_btn = QPushButton("Select All")
         self.sel_clear_btn = QPushButton("Clear")
         self.sel_invert_btn = QPushButton("Invert")
 
         self.more_sel_btn = QToolButton()
-        self.more_sel_btn.setText("More Actions ▾")
+        self.more_sel_btn.setText("More Actions")
+        self.more_sel_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.more_sel_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         more_menu = QMenu(self.more_sel_btn)
         more_menu.addAction("Select by Size Range…", self._select_by_size_range)
@@ -230,29 +250,47 @@ class ArchiveExplorerPage(QWidget):
         more_menu.addAction("Open Containing Folder in Tree", self._open_containing_folder)
         self.more_sel_btn.setMenu(more_menu)
 
-        self.details_toggle_btn = QPushButton("Details")
-        self.details_toggle_btn.setCheckable(True)
-        self.details_toggle_btn.setChecked(True)
+        # Header right-click menu for Windows Explorer-style column toggling
+        self._columns_menu = QMenu(self)
+        self._column_actions: dict[int, QAction] = {}
+        self._toggleable_columns = [
+            (ArchiveTableModel.COL_SIZE, "Uncompressed"),
+            (ArchiveTableModel.COL_CSIZE, "Compressed"),
+            (ArchiveTableModel.COL_RATIO, "Ratio"),
+            (ArchiveTableModel.COL_TYPE, "Type"),
+            (ArchiveTableModel.COL_PATH, "Relative Path"),
+            (ArchiveTableModel.COL_STATUS, "Status"),
+        ]
+        for col_idx, col_name in self._toggleable_columns:
+            act = QAction(col_name, self._columns_menu)
+            act.setCheckable(True)
+            act.setChecked(True)
+            act.toggled.connect(lambda checked, c=col_idx: self._on_column_toggled(c, checked))
+            self._columns_menu.addAction(act)
+            self._column_actions[col_idx] = act
 
-        tools_row.addWidget(self.search_input, 1)
-        tools_row.addWidget(self.ext_combo)
-        tools_row.addWidget(self.selected_only_cb)
-        tools_row.addWidget(self.clear_folder_filter_btn)
-        tools_row.addWidget(self.sel_visible_btn)
-        tools_row.addWidget(self.sel_all_btn)
-        tools_row.addWidget(self.sel_clear_btn)
-        tools_row.addWidget(self.sel_invert_btn)
-        tools_row.addWidget(self.more_sel_btn)
-        tools_row.addWidget(self.details_toggle_btn)
-        root.addLayout(tools_row)
+        self.col_hint_lbl = QLabel("Tip: Right-click column headers to show/hide columns")
+        self.col_hint_lbl.setObjectName("MutedLabel")
+
+        actions_row.addWidget(self.sel_visible_btn)
+        actions_row.addWidget(self.sel_all_btn)
+        actions_row.addWidget(self.sel_clear_btn)
+        actions_row.addWidget(self.sel_invert_btn)
+        actions_row.addWidget(self.more_sel_btn)
+        actions_row.addStretch()
+        actions_row.addWidget(self.col_hint_lbl)
+        root.addLayout(actions_row)
 
         # 4. Horizontal Splitter: Folder Tree | File Table | File Details
         self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.main_splitter.setHandleWidth(5)
 
         self.tree_view = QTreeView()
         self.tree_view.setModel(self._tree_model)
+        self.tree_view.setMinimumWidth(210)
         self.tree_view.setAlternatingRowColors(True)
         self.tree_view.setUniformRowHeights(True)
+        self.tree_view.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.tree_view.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.tree_view.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.tree_view.header().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
@@ -269,6 +307,9 @@ class ArchiveExplorerPage(QWidget):
         self.table_view.setItemDelegateForColumn(ArchiveTableModel.COL_STATUS, self._status_delegate)
 
         hdr = self.table_view.horizontalHeader()
+        hdr.setSectionsMovable(True)
+        hdr.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        hdr.customContextMenuRequested.connect(self._on_header_context_menu)
         hdr.setSectionResizeMode(ArchiveTableModel.COL_CHECK, QHeaderView.ResizeMode.Fixed)
         self.table_view.setColumnWidth(ArchiveTableModel.COL_CHECK, 32)
         hdr.setSectionResizeMode(ArchiveTableModel.COL_NAME, QHeaderView.ResizeMode.Interactive)
@@ -337,13 +378,14 @@ class ArchiveExplorerPage(QWidget):
         self.main_splitter.setStretchFactor(2, 2)
         root.addWidget(self.main_splitter, 1)
 
-        # 5. Extraction Setup Panel
+        # 5. Extraction Setup Panel (balanced 3-row layout — never clips at 1024px)
         extract_box = QGroupBox("Extraction Setup")
         ex_layout = QVBoxLayout(extract_box)
         ex_layout.setContentsMargins(10, 12, 10, 8)
-        ex_layout.setSpacing(6)
+        ex_layout.setSpacing(5)
 
         row1 = QHBoxLayout()
+        row1.setSpacing(6)
         self.dest_input = QLineEdit()
         self.dest_browse_btn = QPushButton("Browse…")
         self.conflict_combo = QComboBox()
@@ -352,22 +394,31 @@ class ArchiveExplorerPage(QWidget):
         self.conflict_combo.addItem("Skip existing files", "skip")
         self.conflict_combo.addItem("Rename new files", "rename")
         self.conflict_combo.addItem("Overwrite existing files", "overwrite")
-        self.use_subfolder_cb = QCheckBox("Archive name head folder")
-        self.preserve_struct_cb = QCheckBox("Preserve folders")
-        self.empty_folders_cb = QCheckBox("Create empty folders")
 
         row1.addWidget(QLabel("Destination:"))
         row1.addWidget(self.dest_input, 1)
         row1.addWidget(self.dest_browse_btn)
         row1.addWidget(QLabel("Conflict policy:"))
         row1.addWidget(self.conflict_combo)
-        row1.addWidget(self.use_subfolder_cb)
-        row1.addWidget(self.preserve_struct_cb)
-        row1.addWidget(self.empty_folders_cb)
         ex_layout.addLayout(row1)
 
         row2 = QHBoxLayout()
+        row2.setSpacing(12)
+        self.use_subfolder_cb = QCheckBox("Archive name head folder")
+        self.use_subfolder_cb.setToolTip("Extract inside a subfolder named after the ZIP archive (e.g. ArchiveName/)")
+        self.preserve_struct_cb = QCheckBox("Preserve folders")
+        self.empty_folders_cb = QCheckBox("Create empty folders")
         self.selection_summary_lbl = QLabel("Selected: 0 files (0.0 B)")
+
+        row2.addWidget(self.use_subfolder_cb)
+        row2.addWidget(self.preserve_struct_cb)
+        row2.addWidget(self.empty_folders_cb)
+        row2.addStretch()
+        row2.addWidget(self.selection_summary_lbl)
+        ex_layout.addLayout(row2)
+
+        row3 = QHBoxLayout()
+        row3.setSpacing(8)
         self.effective_dest_lbl = QLabel("")
         self.effective_dest_lbl.setObjectName("MutedLabel")
         self.preflight_lbl = QLabel("")
@@ -377,14 +428,16 @@ class ArchiveExplorerPage(QWidget):
         self.start_extract_btn.setObjectName("PrimaryButton")
         self.start_extract_btn.setEnabled(False)
 
-        row2.addWidget(self.selection_summary_lbl)
-        row2.addWidget(self.effective_dest_lbl)
-        row2.addWidget(self.preflight_lbl, 1)
-        row2.addWidget(self.check_conflicts_btn)
-        row2.addWidget(self.start_extract_btn)
-        ex_layout.addLayout(row2)
+        row3.addWidget(self.effective_dest_lbl)
+        row3.addWidget(self.preflight_lbl, 1)
+        row3.addWidget(self.check_conflicts_btn)
+        row3.addWidget(self.start_extract_btn)
+        ex_layout.addLayout(row3)
 
         root.addWidget(extract_box)
+
+        # Higher-Z circular loading overlay (zero layout shift)
+        self._loading_overlay = LoadingOverlay(self, blur_target=self.main_splitter)
 
     def _connect_signals(self) -> None:
         self.paste_btn.clicked.connect(self._paste_url)
@@ -404,7 +457,7 @@ class ArchiveExplorerPage(QWidget):
         self.sel_all_btn.clicked.connect(self._select_all)
         self.sel_clear_btn.clicked.connect(self._clear_selection)
         self.sel_invert_btn.clicked.connect(self._invert_selection)
-        self.details_toggle_btn.toggled.connect(self.details_panel.setVisible)
+        self.details_toggle_btn.toggled.connect(self._on_details_toggled)
 
         self.tree_view.clicked.connect(self._on_tree_clicked)
         self._tree_model.folder_check_toggled.connect(self._on_tree_check_toggled)
@@ -421,7 +474,68 @@ class ArchiveExplorerPage(QWidget):
     def apply_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
         self._status_delegate.set_tokens(tokens)
+        self._loading_overlay.set_tokens(tokens)
+        s = self.settings_service.get_settings()
+        self._table_model.set_icon_appearance(s.icon_style, tokens.text_secondary)
+        self._tree_model.set_icon_appearance(s.icon_style, tokens.text_secondary)
+
+        c = tokens.text_primary
+        self.paste_btn.setIcon(get_themed_icon("clipboard", c, 15))
+        self.clear_btn.setIcon(get_themed_icon("x", c, 15))
+        self.open_btn.setIcon(get_themed_icon("link", tokens.accent_text, 15))
+        self.clear_folder_filter_btn.setIcon(get_themed_icon("folder", c, 15))
+        self.details_toggle_btn.setIcon(get_themed_icon("panel-right", c, 15))
+        self.sel_visible_btn.setIcon(get_themed_icon("check-square", c, 15))
+        self.sel_all_btn.setIcon(get_themed_icon("check", c, 15))
+        self.sel_clear_btn.setIcon(get_themed_icon("x", c, 15))
+        self.sel_invert_btn.setIcon(get_themed_icon("invert", c, 15))
+        self.dest_browse_btn.setIcon(get_themed_icon("folder-open", c, 15))
+        self.check_conflicts_btn.setIcon(get_themed_icon("shield-check", c, 15))
+        self.start_extract_btn.setIcon(get_themed_icon("download", tokens.accent_text, 15))
         self.table_view.viewport().update()
+
+    def _on_details_toggled(self, visible: bool) -> None:
+        self.details_panel.setVisible(visible)
+        if visible:
+            sizes = self.main_splitter.sizes()
+            if len(sizes) == 3 and sizes[2] < 200:
+                total = max(800, sum(sizes))
+                t_w = sizes[0] if self.tree_view.isVisible() else 0
+                d_w = 250
+                self.main_splitter.setSizes([t_w, max(350, total - t_w - d_w), d_w])
+
+    def _on_header_context_menu(self, pos) -> None:
+        self._columns_menu.exec(self.table_view.horizontalHeader().mapToGlobal(pos))
+
+    def _on_column_toggled(self, col_idx: int, visible: bool) -> None:
+        self.table_view.setColumnHidden(col_idx, not visible)
+        self._adjust_column_stretch()
+        # Persist visible column names
+        s = self.settings_service.get_settings()
+        s.explorer_visible_columns = [
+            name for idx, name in self._toggleable_columns
+            if self._column_actions[idx].isChecked()
+        ]
+        self.settings_service.update_settings(s)
+
+    def _apply_visible_columns(self, visible_names: list[str]) -> None:
+        visible_set = set(visible_names)
+        for col_idx, col_name in self._toggleable_columns:
+            show = col_name in visible_set
+            act = self._column_actions[col_idx]
+            act.blockSignals(True)
+            act.setChecked(show)
+            act.blockSignals(False)
+            self.table_view.setColumnHidden(col_idx, not show)
+        self._adjust_column_stretch()
+
+    def _adjust_column_stretch(self) -> None:
+        hdr = self.table_view.horizontalHeader()
+        if not self.table_view.isColumnHidden(ArchiveTableModel.COL_PATH):
+            hdr.setSectionResizeMode(ArchiveTableModel.COL_NAME, QHeaderView.ResizeMode.Interactive)
+            hdr.setSectionResizeMode(ArchiveTableModel.COL_PATH, QHeaderView.ResizeMode.Stretch)
+        else:
+            hdr.setSectionResizeMode(ArchiveTableModel.COL_NAME, QHeaderView.ResizeMode.Stretch)
 
     def refresh_from_settings(self) -> None:
         s = self.settings_service.get_settings()
@@ -433,6 +547,10 @@ class ArchiveExplorerPage(QWidget):
         self.use_subfolder_cb.setChecked(s.use_archive_name_subfolder)
         self.preserve_struct_cb.setChecked(s.preserve_folder_structure)
         self.empty_folders_cb.setChecked(s.create_empty_folders)
+        self.tree_view.setVisible(s.show_folder_tree)
+        self._table_model.set_icon_appearance(s.icon_style, self._tokens.text_secondary)
+        self._tree_model.set_icon_appearance(s.icon_style, self._tokens.text_secondary)
+        self._apply_visible_columns(s.explorer_visible_columns)
         self._reload_recent_combo()
         self._update_effective_dest_label()
 
@@ -485,9 +603,8 @@ class ArchiveExplorerPage(QWidget):
             return
         self.error_panel.setVisible(False)
         self.attach_banner.setVisible(False)
-        self.open_progress_panel.setVisible(True)
         self.open_btn.setEnabled(False)
-        self.open_stage_label.setText("1. Validating URL…")
+        self._loading_overlay.show_loading("1. Validating URL…")
         self.archive_service.open_archive(
             norm,
             on_stage=self._bridge.stage_changed.emit,
@@ -506,21 +623,21 @@ class ArchiveExplorerPage(QWidget):
     def _on_open_stage(self, stage_key: str, msg: str) -> None:
         stage_map = dict(_OPEN_STAGES)
         label = stage_map.get(stage_key, stage_key)
-        self.open_stage_label.setText(f"{label} — {msg}")
+        self._loading_overlay.update_message(f"{label} — {msg}")
 
     def _on_archive_opened(self, archive: ArchiveModel) -> None:
         self._current_archive = archive
-        self.open_progress_panel.setVisible(False)
+        self._loading_overlay.hide_loading()
         self.open_btn.setEnabled(True)
         self._reload_recent_combo()
 
-        disp = archive.display_name if len(archive.display_name) <= 48 else archive.display_name[:45] + "…"
+        disp = archive.display_name if len(archive.display_name) <= 44 else archive.display_name[:41] + "…"
         self.sum_name.setText(f"<b>{disp}</b>")
         self.sum_name.setToolTip(archive.display_name)
         self.sum_host.setText(f"Host: {archive.host or '—'}")
         self.sum_host.setToolTip(archive.source_url_redacted)
         self.sum_size.setText(
-            f"Archive size: {human_size(archive.archive_size) if archive.archive_size is not None else 'Unknown'}"
+            f"Size: {human_size(archive.archive_size) if archive.archive_size is not None else 'Unknown'}"
         )
         self.sum_counts.setText(
             f"Files: {archive.file_count:,} ({archive.folder_count:,} folders)"
@@ -533,7 +650,10 @@ class ArchiveExplorerPage(QWidget):
             else ("Not supported" if archive.range_supported is False else "Unknown")
         )
         self.sum_range.setText(f"Range: {rng}")
-        self.sum_validated.setText(f"Validated: {archive.validated_at.split('T')[-1]}")
+        raw_t = archive.validated_at.split("T")[-1]
+        clean_t = raw_t.split("+", 1)[0].split("-", 1)[0].rstrip("Z")
+        self.sum_validated.setText(f"Validated: {clean_t}")
+        self.sum_validated.setToolTip(archive.validated_at)
 
         self._table_model.set_entries(archive.entries)
         self._tree_model.set_entries(disp, archive.entries)
@@ -603,7 +723,7 @@ class ArchiveExplorerPage(QWidget):
         )
 
     def _on_archive_open_failed(self, mapped: MappedError) -> None:
-        self.open_progress_panel.setVisible(False)
+        self._loading_overlay.hide_loading()
         self.open_btn.setEnabled(True)
         self._pending_attach_record = None
         self.error_title_lbl.setText(f"<b>[{mapped.code}] {mapped.title}:</b> {mapped.message}")
@@ -637,15 +757,14 @@ class ArchiveExplorerPage(QWidget):
             self._table_model.set_entries_checked(entry_ids, checked)
 
     def _run_with_busy_indicator(self, label: str, fn) -> None:
-        self.open_stage_label.setText(label)
-        self.open_progress_panel.setVisible(True)
+        self._loading_overlay.show_loading(label)
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         QApplication.processEvents()
         try:
             fn()
         finally:
             QApplication.restoreOverrideCursor()
-            self.open_progress_panel.setVisible(False)
+            self._loading_overlay.hide_loading()
             QApplication.processEvents()
 
     def _bulk_set_checked_ids(self, ids: set[str], label: str) -> None:
@@ -664,7 +783,9 @@ class ArchiveExplorerPage(QWidget):
     def _update_effective_dest_label(self) -> None:
         eff = self._effective_destination_dir()
         if eff and self._current_archive and self.use_subfolder_cb.isChecked():
-            self.effective_dest_lbl.setText(f"→ …/{os.path.basename(eff)}")
+            tail = os.path.basename(eff)
+            short_tail = tail if len(tail) <= 28 else f"{tail[:16]}…{tail[-9:]}"
+            self.effective_dest_lbl.setText(f"Output → …/{short_tail}")
             self.effective_dest_lbl.setToolTip(f"Effective output folder: {eff}")
         else:
             self.effective_dest_lbl.setText("")

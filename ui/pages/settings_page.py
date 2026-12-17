@@ -1,15 +1,18 @@
 """Settings page with clean stacked labels, preset dropdowns (Ctrl+Click custom), and validated controls."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
+    QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
     QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea,
     QTabWidget, QVBoxLayout, QWidget,
 )
 
 from models.settings import AppSettings, SETTING_SPECS
 from services.settings_service import SettingsService
+from ui.themes import LIGHT_TOKENS, ThemeTokens
+from ui.themes.icons import get_themed_icon
+from ui.widgets.loading_overlay import LoadingOverlay
 from ui.widgets.preset_value_input import PresetValueInput
 
 
@@ -57,6 +60,12 @@ class SettingsPage(QWidget):
         self.theme_combo.addItem("Light", "light")
         self.theme_combo.addItem("Dark", "dark")
 
+        self.icon_style_combo = QComboBox()
+        self.icon_style_combo.setMaxVisibleItems(10)
+        self.icon_style_combo.addItem("Unicolor Theme SVG (Recommended)", "theme_svg")
+        self.icon_style_combo.addItem("System / Windows Default Icons", "system_native")
+
+        self.show_tree_cb = QCheckBox("Show folder hierarchy tree panel in Archive Explorer")
         self.font_size_input = self._preset_input("font_size_pt")
         self.ui_scale_input = self._preset_input("ui_scale_pct")
         self.restore_ws_cb = QCheckBox("Restore previous workspace on launch")
@@ -66,6 +75,8 @@ class SettingsPage(QWidget):
         self.clear_recent_btn = QPushButton("Clear Recent URL History")
 
         gen_form.addRow(self._label_with_meta("theme"), self.theme_combo)
+        gen_form.addRow(self._label_with_meta("icon_style"), self.icon_style_combo)
+        gen_form.addRow(self._label_with_meta("show_folder_tree"), self.show_tree_cb)
         gen_form.addRow(self._label_with_meta("font_size_pt"), self.font_size_input)
         gen_form.addRow(self._label_with_meta("ui_scale_pct"), self.ui_scale_input)
         gen_form.addRow(self._label_with_meta("restore_workspace"), self.restore_ws_cb)
@@ -81,10 +92,10 @@ class SettingsPage(QWidget):
         out_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         dest_row = QHBoxLayout()
         self.default_dir_input = QLineEdit()
-        browse_btn = QPushButton("Browse…")
-        browse_btn.clicked.connect(self._browse_default_dir)
+        self.browse_default_btn = QPushButton("Browse…")
+        self.browse_default_btn.clicked.connect(self._browse_default_dir)
         dest_row.addWidget(self.default_dir_input, 1)
-        dest_row.addWidget(browse_btn)
+        dest_row.addWidget(self.browse_default_btn)
 
         self.use_zip_subfolder_cb = QCheckBox("Extract into <destination>/<archive_name>/ head folder")
         self.ask_dest_cb = QCheckBox("Prompt for destination before starting each session")
@@ -202,6 +213,16 @@ class SettingsPage(QWidget):
         self.reset_btn.clicked.connect(self.reset_defaults)
         self.clear_recent_btn.clicked.connect(self._clear_recent_urls)
 
+        self._loading_overlay = LoadingOverlay(self, blur_target=self.tabs)
+
+    def apply_theme(self, tokens: ThemeTokens) -> None:
+        self._loading_overlay.set_tokens(tokens)
+        c = tokens.text_primary
+        self.save_btn.setIcon(get_themed_icon("save", tokens.accent_text, 15))
+        self.reset_btn.setIcon(get_themed_icon("refresh", c, 15))
+        self.clear_recent_btn.setIcon(get_themed_icon("trash", c, 15))
+        self.browse_default_btn.setIcon(get_themed_icon("folder", c, 15))
+
     def _label_with_meta(self, key: str) -> QWidget:
         spec = SETTING_SPECS[key]
         container = QWidget()
@@ -254,6 +275,10 @@ class SettingsPage(QWidget):
         idx = self.theme_combo.findData(s.theme)
         if idx >= 0:
             self.theme_combo.setCurrentIndex(idx)
+        iidx = self.icon_style_combo.findData(s.icon_style)
+        if iidx >= 0:
+            self.icon_style_combo.setCurrentIndex(iidx)
+        self.show_tree_cb.setChecked(s.show_folder_tree)
         self.font_size_input.set_value(s.font_size_pt)
         self.ui_scale_input.set_value(s.ui_scale_pct)
         self.restore_ws_cb.setChecked(s.restore_workspace)
@@ -295,6 +320,8 @@ class SettingsPage(QWidget):
         current = self.settings_service.get_settings()
         updated = AppSettings(
             theme=str(self.theme_combo.currentData()),
+            icon_style=str(self.icon_style_combo.currentData()),
+            show_folder_tree=self.show_tree_cb.isChecked(),
             font_size_pt=self.font_size_input.value(),
             ui_scale_pct=self.ui_scale_input.value(),
             restore_workspace=self.restore_ws_cb.isChecked(),
@@ -328,18 +355,26 @@ class SettingsPage(QWidget):
             window_geometry_b64=current.window_geometry_b64,
             sidebar_width=current.sidebar_width,
             explorer_splitter_sizes=current.explorer_splitter_sizes,
+            explorer_visible_columns=current.explorer_visible_columns,
             recent_urls=current.recent_urls,
         )
-        errors = self.settings_service.update_settings(updated)
-        if errors:
-            self.validation_lbl.setText("; ".join(errors.values()))
-            self.notify.emit("Settings validation failed. Check highlighted values.", "error")
-            return
-        scale_note = " Restart to apply GUI scale change." if updated.ui_scale_pct != current.ui_scale_pct else ""
-        self.validation_lbl.setText(f"Settings saved.{scale_note}")
-        self.theme_requested.emit(updated.theme)
-        self.appearance_changed.emit(updated.theme, updated.font_size_pt)
-        self.notify.emit(f"Settings saved and applied.{scale_note}", "success")
+        self._loading_overlay.show_loading("Saving and applying settings…")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        QApplication.processEvents()
+        try:
+            errors = self.settings_service.update_settings(updated)
+            if errors:
+                self.validation_lbl.setText("; ".join(errors.values()))
+                self.notify.emit("Settings validation failed. Check highlighted values.", "error")
+                return
+            scale_note = " Restart to apply GUI scale change." if updated.ui_scale_pct != current.ui_scale_pct else ""
+            self.validation_lbl.setText(f"Settings saved.{scale_note}")
+            self.theme_requested.emit(updated.theme)
+            self.appearance_changed.emit(updated.theme, updated.font_size_pt)
+            self.notify.emit(f"Settings saved and applied.{scale_note}", "success")
+        finally:
+            QApplication.restoreOverrideCursor()
+            QTimer.singleShot(180, self._loading_overlay.hide_loading)
 
     def reset_defaults(self) -> None:
         ans = QMessageBox.question(
@@ -350,12 +385,19 @@ class SettingsPage(QWidget):
         )
         if ans != QMessageBox.StandardButton.Yes:
             return
-        fresh = AppSettings()
-        self.settings_service.update_settings(fresh)
-        self.load_from_service()
-        self.theme_requested.emit(fresh.theme)
-        self.appearance_changed.emit(fresh.theme, fresh.font_size_pt)
-        self.notify.emit("Settings reset to defaults.", "info")
+        self._loading_overlay.show_loading("Resetting settings to defaults…")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        QApplication.processEvents()
+        try:
+            fresh = AppSettings()
+            self.settings_service.update_settings(fresh)
+            self.load_from_service()
+            self.theme_requested.emit(fresh.theme)
+            self.appearance_changed.emit(fresh.theme, fresh.font_size_pt)
+            self.notify.emit("Settings reset to defaults.", "info")
+        finally:
+            QApplication.restoreOverrideCursor()
+            QTimer.singleShot(180, self._loading_overlay.hide_loading)
 
     def _browse_default_dir(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "Choose Default Output Folder", self.default_dir_input.text())

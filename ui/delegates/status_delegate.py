@@ -38,6 +38,13 @@ class StatusDelegate(QStyledItemDelegate):
         if option.state & option.state.State_Selected:
             painter.fillRect(option.rect, QColor(self._tokens.surface_selected))
 
+        symbol = _STATUS_ICONS.get(key, "•")
+        if key in ("ready", "waiting"):
+            painter.setPen(QColor(self._tokens.text_secondary))
+            painter.drawText(option.rect, Qt.AlignmentFlag.AlignCenter, f"{symbol} {raw_text}")
+            painter.restore()
+            return
+
         accent = QColor(self._tokens.text_secondary)
         if key in ("completed", "done"):
             accent = QColor(self._tokens.success)
@@ -61,7 +68,6 @@ class StatusDelegate(QStyledItemDelegate):
         painter.setPen(QPen(accent, 1))
         painter.drawRoundedRect(badge_rect, 4, 4)
 
-        symbol = _STATUS_ICONS.get(key, "•")
         painter.setPen(QColor(self._tokens.text_primary))
         painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, f"{symbol} {raw_text}")
         painter.restore()

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication
+from persistence.paths import resolve_resource_path
 
 
 @dataclass(frozen=True)
@@ -91,6 +92,10 @@ def detect_system_dark() -> bool:
 
 
 def build_stylesheet(t: ThemeTokens, font_size_pt: int = 10) -> str:
+    check_svg = resolve_resource_path("icons", "check.svg").replace("\\", "/")
+    chevron_svg = resolve_resource_path(
+        "icons", "chevron-down-dark.svg" if t.is_dark else "chevron-down-light.svg"
+    ).replace("\\", "/")
     return f"""
     QMainWindow, QDialog {{
         background-color: {t.window_background};
@@ -100,6 +105,24 @@ def build_stylesheet(t: ThemeTokens, font_size_pt: int = 10) -> str:
         color: {t.text_primary};
         font-family: "Segoe UI", "Inter", system-ui, sans-serif;
         font-size: {font_size_pt}pt;
+    }}
+    QCheckBox {{
+        spacing: 7px;
+    }}
+    QCheckBox::indicator {{
+        width: 15px;
+        height: 15px;
+        border: 1.5px solid {t.border};
+        border-radius: 3px;
+        background-color: {t.surface_background};
+    }}
+    QCheckBox::indicator:hover {{
+        border-color: {t.accent};
+    }}
+    QCheckBox::indicator:checked {{
+        background-color: {t.accent};
+        border-color: {t.accent};
+        image: url("{check_svg}");
     }}
     QComboBox {{
         combobox-popup: 0;
@@ -147,17 +170,27 @@ def build_stylesheet(t: ThemeTokens, font_size_pt: int = 10) -> str:
         font-size: 10.5pt;
         font-weight: 600;
     }}
-    QPushButton {{
+    QPushButton, QToolButton {{
         background-color: {t.surface_background};
         border: 1px solid {t.border};
         border-radius: 5px;
         padding: 5px 12px;
         min-height: 22px;
     }}
-    QPushButton:hover {{
+    QToolButton[popupMode="1"] {{
+        padding-right: 22px;
+    }}
+    QToolButton::menu-indicator {{
+        image: url("{chevron_svg}");
+        subcontrol-position: right center;
+        right: 6px;
+        width: 12px;
+        height: 12px;
+    }}
+    QPushButton:hover, QToolButton:hover {{
         background-color: {t.surface_hover};
     }}
-    QPushButton:disabled {{
+    QPushButton:disabled, QToolButton:disabled {{
         color: {t.text_secondary};
         opacity: 0.6;
     }}
@@ -194,6 +227,27 @@ def build_stylesheet(t: ThemeTokens, font_size_pt: int = 10) -> str:
         border-radius: 5px;
         padding: 4px 8px;
         selection-background-color: {t.surface_selected};
+    }}
+    QComboBox {{
+        padding: 4px 28px 4px 10px;
+        min-height: 22px;
+    }}
+    QComboBox::drop-down {{
+        subcontrol-origin: padding;
+        subcontrol-position: top right;
+        width: 24px;
+        border-left: 1px solid {t.border};
+        border-top-right-radius: 4px;
+        border-bottom-right-radius: 4px;
+        background-color: transparent;
+    }}
+    QComboBox::drop-down:hover {{
+        background-color: {t.surface_hover};
+    }}
+    QComboBox::down-arrow {{
+        image: url("{chevron_svg}");
+        width: 13px;
+        height: 13px;
     }}
     QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{
         border: 1px solid {t.accent};
@@ -261,7 +315,17 @@ def build_stylesheet(t: ThemeTokens, font_size_pt: int = 10) -> str:
         padding: 4px 6px;
     }}
     QSplitter::handle {{
-        background-color: {t.border};
+        background-color: transparent;
+    }}
+    QSplitter::handle:horizontal {{
+        width: 6px;
+    }}
+    QSplitter::handle:vertical {{
+        height: 6px;
+    }}
+    QSplitter::handle:hover {{
+        background-color: {t.accent};
+        border-radius: 2px;
     }}
     QFrame#ToastBanner {{
         background-color: {t.panel_background};

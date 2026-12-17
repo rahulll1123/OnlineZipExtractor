@@ -31,6 +31,7 @@ from ui.pages.downloads_page import DownloadsPage
 from ui.pages.history_page import HistoryPage
 from ui.pages.settings_page import SettingsPage
 from ui.themes import ThemeManager, ThemeTokens
+from ui.themes.icons import get_themed_icon
 from ui.widgets.toast_banner import ToastBanner
 
 
@@ -126,6 +127,7 @@ class MainWindow(QMainWindow):
         self.context_lbl.setMinimumWidth(120)
 
         self.quick_theme_combo = QComboBox()
+        self.quick_theme_combo.setMinimumWidth(140)
         self.quick_theme_combo.setMaxVisibleItems(10)
         self.quick_theme_combo.addItem("Theme: System", "system")
         self.quick_theme_combo.addItem("Theme: Light", "light")
@@ -134,7 +136,7 @@ class MainWindow(QMainWindow):
         if idx >= 0:
             self.quick_theme_combo.setCurrentIndex(idx)
 
-        self.help_btn = QPushButton("ⓘ Help")
+        self.help_btn = QPushButton("Help")
         self.help_btn.setToolTip("Keyboard shortcuts and feature guide (F1)")
         self.quick_settings_btn = QPushButton("Settings")
         top_layout.addWidget(self.brand_lbl)
@@ -147,6 +149,7 @@ class MainWindow(QMainWindow):
 
         # Main horizontal splitter (Sidebar | Content)
         self.shell_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.shell_splitter.setHandleWidth(4)
 
         self.sidebar = QFrame()
         self.sidebar.setObjectName("Sidebar")
@@ -179,19 +182,15 @@ class MainWindow(QMainWindow):
         out_hdr = QLabel("Default Output")
         out_hdr.setObjectName("MutedLabel")
         self.sidebar_output_lbl = QLabel("")
-        self.sidebar_output_lbl.setWordWrap(True)
         self.sidebar_output_lbl.setObjectName("MutedLabel")
         side_layout.addWidget(out_hdr)
         side_layout.addWidget(self.sidebar_output_lbl)
 
-        # Right area: Toast banner + Stacked pages
+        # Right area: Stacked pages + floating higher-Z Toast banner
         content_wrap = QWidget()
         content_layout = QVBoxLayout(content_wrap)
         content_layout.setContentsMargins(0, 0, 0, 0)
         content_layout.setSpacing(0)
-
-        self.toast = ToastBanner(content_wrap)
-        content_layout.addWidget(self.toast)
 
         self.stack = QStackedWidget()
         self.explorer_page = ArchiveExplorerPage(
@@ -208,6 +207,9 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.diagnostics_page)
         self.stack.addWidget(self.settings_page)
         content_layout.addWidget(self.stack, 1)
+
+        # ToastBanner is parented to content_wrap (outside layout) so alerts float on higher Z-axis
+        self.toast = ToastBanner(content_wrap)
 
         self.shell_splitter.addWidget(self.sidebar)
         self.shell_splitter.addWidget(content_wrap)
@@ -324,7 +326,9 @@ class MainWindow(QMainWindow):
             arc = self.explorer_page._current_archive
             prefix = f"{self._short_label(arc.display_name)} — " if arc else ""
             self.context_lbl.setText(f"{prefix}{names[page_index]}")
-            if page_index == self.PAGE_HISTORY:
+            if page_index == self.PAGE_DOWNLOADS:
+                self.downloads_page.sync_from_service()
+            elif page_index == self.PAGE_HISTORY:
                 self.history_page.refresh()
             elif page_index == self.PAGE_DIAGNOSTICS:
                 self.diagnostics_page.refresh()
@@ -360,8 +364,11 @@ class MainWindow(QMainWindow):
 
     def _update_sidebar_output(self) -> None:
         s = self.settings_service.get_settings()
-        self.sidebar_output_lbl.setText(s.default_output_dir)
-        self.sidebar_output_lbl.setToolTip(s.default_output_dir)
+        raw = s.default_output_dir
+        avail = max(120, self.sidebar.width() - 28)
+        elided = self.sidebar_output_lbl.fontMetrics().elidedText(raw, Qt.TextElideMode.ElideMiddle, avail)
+        self.sidebar_output_lbl.setText(elided)
+        self.sidebar_output_lbl.setToolTip(raw)
 
     def _on_quick_theme_changed(self, _idx: int) -> None:
         pref = str(self.quick_theme_combo.currentData())
@@ -394,9 +401,18 @@ class MainWindow(QMainWindow):
                 self.theme_manager.apply(app, "system")
 
     def _apply_theme_tokens(self, tokens: ThemeTokens) -> None:
+        nav_icons = ["archive", "download", "history", "activity", "settings"]
+        for btn, icon_name in zip(self._nav_buttons, nav_icons):
+            btn.setIcon(get_themed_icon(icon_name, tokens.text_primary, 16))
+        self.help_btn.setIcon(get_themed_icon("info", tokens.text_primary, 15))
+        self.quick_settings_btn.setIcon(get_themed_icon("settings", tokens.text_primary, 15))
+
         self.explorer_page.apply_theme(tokens)
         self.downloads_page.apply_theme(tokens)
         self.history_page.apply_theme(tokens)
+        self.diagnostics_page.apply_theme(tokens)
+        self.settings_page.apply_theme(tokens)
+        self._update_sidebar_output()
 
     def _flush_events(self) -> None:
         batch = self.event_bus.drain_batch(max_terminal=500, max_progress=500)
@@ -407,6 +423,9 @@ class MainWindow(QMainWindow):
         speed_txt = f"{human_size(bps)}/s" if bps > 0 else "—"
         state_txt = "Extracting" if active else "Ready"
         self.status_lbl.setText(f"Status: {state_txt} | Active sessions: {active} | Aggregate speed: {speed_txt}")
+        dl_btn = self._nav_group.button(self.PAGE_DOWNLOADS)
+        if dl_btn is not None:
+            dl_btn.setText(f"Downloads ({active})" if active else "Downloads")
         if active:
             self.downloads_page.refresh_active_summary()
 
